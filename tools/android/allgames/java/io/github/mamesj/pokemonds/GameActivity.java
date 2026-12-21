@@ -363,8 +363,18 @@ public class GameActivity extends SDLActivity {
         self.runOnUiThread(() -> self.nextStep());
     }
 
+    // Whether this build's manifest asks for access to files at all (FullDex Lite's does not: it
+    // goes straight to the folder picker, whose ROMs are copied into the app's folder).
+    private boolean asksForFiles() {
+        try {
+            String[] asked = getPackageManager().getPackageInfo(getPackageName(), PackageManager.GET_PERMISSIONS).requestedPermissions;
+            String need = Build.VERSION.SDK_INT >= 30 ? "android.permission.MANAGE_EXTERNAL_STORAGE" : Manifest.permission.WRITE_EXTERNAL_STORAGE;
+            return asked != null && java.util.Arrays.asList(asked).contains(need);
+        } catch (Exception error) { return true; }
+    }
+
     private void nextStep() {
-        if (!broadFileAccess() && !waitingForAccess) {
+        if (!broadFileAccess() && !waitingForAccess && asksForFiles()) {
             waitingForAccess = true;
             try {
                 if (Build.VERSION.SDK_INT >= 30) {
