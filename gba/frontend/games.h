@@ -427,6 +427,9 @@ inline std::string KeyFromFile(const std::string& file)
     return k.empty() ? "game" : k;
 }
 
+// Game::patch of a game that brings its own widescreen (nothing to put on its ROM).
+inline const char* const kBuiltInWide = "built-in";
+
 // What a ROM (as it will be played) is: one of ours, a hack of one (widescreen if the patch
 // fits), or another game (played as it is).
 inline void Identify(Game& g, const std::vector<uint8_t>& rom)
@@ -448,6 +451,14 @@ inline void Identify(Game& g, const std::vector<uint8_t>& rom)
         if (g.key == k.key) g.key = "hack-" + g.key;
     g.name = g.fileName.substr(0, g.fileName.rfind('.'));
     for (char& c : g.name) c = (char)toupper((unsigned char)c);
+    // A game built with its own widescreen for this player: no patch goes on it.
+    static const char builtIn[] = "FULLDEX-WIDE-BUILTIN-1";
+    if (std::search(rom.begin(), rom.end(), builtIn, builtIn + sizeof builtIn - 1) != rom.end())
+    {
+        g.patch = kBuiltInWide;
+        g.colour = 0xFF2A6E50;
+        return;
+    }
     // A hack gets widescreen if it left alone everything a patch needs (whatever its code).
     std::string why;
     for (const WidePatch& p : kWidePatches)
@@ -520,7 +531,7 @@ struct ScanCache
             }
             // (An older list's lines: looked at again. 13 fields since #163: a hack using the
             // widescreen patch's space is no longer listed as one to try widescreen on.)
-            if (f.size() != 13 || f[12] != "3") continue;
+            if (f.size() != 13 || f[12] != "4") continue;
             Game g;
             g.rom = f[1];
             g.ips = f[2];
@@ -574,7 +585,7 @@ struct ScanCache
             snprintf(colour, sizeof colour, "%08X", (unsigned)g.colour);
             out += clean(e.first) + "\t" + clean(g.rom) + "\t" + clean(g.ips) + "\t" + clean(g.fileName) + "\t" + clean(g.key) +
                    "\t" + clean(g.name) + "\t" + g.sha1 + "\t" + g.patch + "\t" + clean(g.why) + "\t" + colour + "\t" +
-                   (g.known ? "1" : "0") + "\t" + (g.forced ? "1" : "0") + "\t3\n";
+                   (g.known ? "1" : "0") + "\t" + (g.forced ? "1" : "0") + "\t4\n";
         }
         WriteFile(path, std::vector<uint8_t>(out.begin(), out.end()));
         changed = false;
@@ -767,7 +778,7 @@ inline bool Prepare(const Game& g, std::vector<uint8_t>& rom, std::string& error
         }
     }
     if (beforeWide) *beforeWide = rom;
-    if (g.patch.empty() || (g.forced && !tryForced)) return true;
+    if (g.patch.empty() || g.patch == kBuiltInWide || (g.forced && !tryForced)) return true;
     const WidePatch* p = FindPatch(g.patch);
     std::string why;
     if (p && g.forced) return ApplyIps(rom, p->ips, p->ipsSize) || (error = "THE WIDESCREEN PATCH DOESN'T FIT", false);
