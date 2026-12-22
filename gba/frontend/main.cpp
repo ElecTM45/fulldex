@@ -610,6 +610,8 @@ struct App
     SDL_Window* win = nullptr;
     SDL_Renderer* ren = nullptr;
     SDL_Texture* gameTex = nullptr;   // the GBA picture, MaxW x 160
+    SDL_Texture* hdSprTex = nullptr;  // A SPRITE SHOWN SMALLER (GBAHdSprite): all its pixels, and what is in front of it
+    SDL_Texture* hdFrontTex = nullptr;
     SDL_Texture* zoomTex = nullptr;   // ZOOM / LOOK AROUND: the window shown, up to 800 x 800
     SDL_Texture* zoomHdTex = nullptr; // ... through the HD filter (grown to the largest asked for)
     int zoomHdW = 0, zoomHdH = 0;
@@ -759,6 +761,7 @@ struct App
     float tintNow[3] = { 256, 256, 256 };
     int tintSent[3] = { 256, 256, 256 }, tintFrames = 0, dnLog = 0;
     PkWideCamera::Camera camera;
+    std::vector<uint32_t> hdSprFx;   // (DrawHdSprite: its pixels, colour corrected)
     std::vector<uint32_t> frame240 = std::vector<uint32_t>((size_t)GbaW * GbaH);
     std::vector<uint32_t> zoomBuf = std::vector<uint32_t>((size_t)PkWideCamera::Camera::MaxW * PkWideCamera::Camera::MaxH);
     PkWideCamera::Window zoomWin;
@@ -1431,7 +1434,7 @@ struct App
         for (auto& kv : artTex)
             if (kv.second) SDL_DestroyTexture(kv.second);
         artTex.clear();
-        for (SDL_Texture** t : { &uiTex, &glassTex, &bigTex, &gameTex, &hdTex, &lcdTex, &zoomTex, &zoomHdTex })
+        for (SDL_Texture** t : { &uiTex, &glassTex, &bigTex, &gameTex, &hdTex, &lcdTex, &hdSprTex, &hdFrontTex, &zoomTex, &zoomHdTex })
             if (*t)
             {
                 SDL_DestroyTexture(*t);
@@ -5682,6 +5685,57 @@ struct App
         if (lcd) DrawLcd(dst, w.w, w.h);
     }
 
+    // A sprite the game asked to have shown smaller (mGBA's GBAHdSprite; the picture was drawn without
+    // it): over the picture at `dst`, at the screen's own resolution, so none of its pixels is lost.
+    void DrawHdSprite(const SDL_Rect& dst, int w, bool colour)
+    {
+        const GBAHdSprite* s = core ? GBACoreGetHdSprite(core) : nullptr;
+        if (!s) return;
+        const int N = GBA_VIDEO_HD_SPRITE_MAX;
+        auto make = [&](SDL_Texture*& tex, int tw, int th) {
+            if (tex) return;
+            tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, tw, th);
+            if (!tex) return;
+            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+        };
+        make(hdSprTex, N, N);
+        make(hdFrontTex, GBA_VIDEO_MAX_HORIZONTAL_PIXELS, GbaH);
+        if (!hdSprTex || !hdFrontTex) return;
+        const uint32_t* px = s->px;
+        const uint32_t* front = &s->front[0][0];
+        if (colour && !colourLut.empty())
+        {
+            hdSprFx.resize((size_t)N * N + (size_t)GBA_VIDEO_MAX_HORIZONTAL_PIXELS * GbaH);
+            auto fix = [&](const uint32_t* from, uint32_t* to, size_t n) {
+                for (size_t i = 0; i < n; i++)
+                {
+                    const uint32_t p = from[i];
+                    to[i] = (p & 0xFF000000u) | (colourLut[((p >> 3) & 31) | (((p >> 11) & 31) << 5) | (((p >> 19) & 31) << 10)] & 0xFFFFFFu);
+                }
+            };
+            fix(px, hdSprFx.data(), (size_t)N * N);
+            fix(front, hdSprFx.data() + (size_t)N * N, (size_t)GBA_VIDEO_MAX_HORIZONTAL_PIXELS * GbaH);
+            px = hdSprFx.data();
+            front = hdSprFx.data() + (size_t)N * N;
+        }
+        SDL_UpdateTexture(hdSprTex, nullptr, px, N * 4);
+        SDL_UpdateTexture(hdFrontTex, nullptr, front, GBA_VIDEO_MAX_HORIZONTAL_PIXELS * 4);
+        const float kx = (float)dst.w / w, ky = (float)dst.h / GbaH;
+        const float r = (float)s->num / s->den;
+        const SDL_Rect from = { 0, 0, s->w, s->h };
+        const SDL_FRect to = { dst.x + (s->x + s->w * (1 - r) / 2) * kx, dst.y + (s->y + s->h * (1 - r)) * ky, s->w * r * kx, s->h * r * ky };
+        // (not past the picture, when the sprite is part way out of it)
+        SDL_Rect clip;
+        const bool clipped = SDL_RenderIsClipEnabled(ren);
+        SDL_RenderGetClipRect(ren, &clip);
+        SDL_RenderSetClipRect(ren, &dst);
+        SDL_RenderCopyF(ren, hdSprTex, &from, &to);
+        const SDL_Rect all = { 0, 0, w, GbaH };
+        SDL_RenderCopy(ren, hdFrontTex, &all, &dst);
+        SDL_RenderSetClipRect(ren, clipped ? &clip : nullptr);
+    }
+
     void DrawGame()
     {
         if (zoomShown && zoomWin.valid)
@@ -5743,6 +5797,7 @@ struct App
                 const SDL_Rect r = { 0, 0, w * HdFactor, GbaH * HdFactor };
                 SDL_UpdateTexture(hdTex, &r, fxOut.data(), w * HdFactor * 4);
                 SDL_RenderCopy(ren, hdTex, &r, &dst);
+                DrawHdSprite(dst, w, colour);
                 if (lcd) DrawLcd(dst, w);
                 return;
             }
@@ -5768,6 +5823,7 @@ struct App
                 SDL_SetRenderTarget(ren, bigTex);
                 const SDL_Rect bd = { 0, 0, w * n, GbaH * n };
                 SDL_RenderCopy(ren, gameTex, &src, &bd);
+                DrawHdSprite(bd, w, colour);
                 SDL_SetRenderTarget(ren, nullptr);
                 SDL_RenderCopy(ren, bigTex, &bd, &dst);
                 if (lcd) DrawLcd(dst, w);
@@ -5776,6 +5832,7 @@ struct App
         }
         SDL_SetTextureScaleMode(gameTex, scaling == "smooth" ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
         SDL_RenderCopy(ren, gameTex, &src, &dst);
+        DrawHdSprite(dst, w, colour);
         if (lcd) DrawLcd(dst, w);
     }
 
