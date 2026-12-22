@@ -611,6 +611,7 @@ struct App
     SDL_Renderer* ren = nullptr;
     SDL_Texture* gameTex = nullptr;   // the GBA picture, MaxW x 160
     SDL_Texture* hdSprTex = nullptr;  // A SPRITE SHOWN SMALLER (GBAHdSprite): all its pixels, and what is in front of it
+    SDL_Texture* hdSprBig = nullptr;  // ... its pixels grown, so that they all come out the same size
     SDL_Texture* hdFrontTex = nullptr;
     SDL_Texture* zoomTex = nullptr;   // ZOOM / LOOK AROUND: the window shown, up to 800 x 800
     SDL_Texture* zoomHdTex = nullptr; // ... through the HD filter (grown to the largest asked for)
@@ -761,6 +762,7 @@ struct App
     float tintNow[3] = { 256, 256, 256 };
     int tintSent[3] = { 256, 256, 256 }, tintFrames = 0, dnLog = 0;
     PkWideCamera::Camera camera;
+    bool hdSprBigFailed = false;
     std::vector<uint32_t> hdSprFx;   // (DrawHdSprite: its pixels, colour corrected)
     std::vector<uint32_t> frame240 = std::vector<uint32_t>((size_t)GbaW * GbaH);
     std::vector<uint32_t> zoomBuf = std::vector<uint32_t>((size_t)PkWideCamera::Camera::MaxW * PkWideCamera::Camera::MaxH);
@@ -1434,7 +1436,7 @@ struct App
         for (auto& kv : artTex)
             if (kv.second) SDL_DestroyTexture(kv.second);
         artTex.clear();
-        for (SDL_Texture** t : { &uiTex, &glassTex, &bigTex, &gameTex, &hdTex, &lcdTex, &hdSprTex, &hdFrontTex, &zoomTex, &zoomHdTex })
+        for (SDL_Texture** t : { &uiTex, &glassTex, &bigTex, &gameTex, &hdTex, &lcdTex, &hdSprTex, &hdSprBig, &hdFrontTex, &zoomTex, &zoomHdTex })
             if (*t)
             {
                 SDL_DestroyTexture(*t);
@@ -5724,13 +5726,40 @@ struct App
         const float kx = (float)dst.w / w, ky = (float)dst.h / GbaH;
         const float r = (float)s->num / s->den;
         const SDL_Rect from = { 0, 0, s->w, s->h };
-        const SDL_FRect to = { dst.x + (s->x + s->w * (1 - r) / 2) * kx, dst.y + (s->y + s->h * (1 - r)) * ky, s->w * r * kx, s->h * r * ky };
+        const SDL_FRect to = { dst.x + (s->x + s->w * (1 - r) / 2) * kx, dst.y + (s->y + s->h * (1 - r) / 2) * ky, s->w * r * kx, s->h * r * ky };
+        // Grown a whole number of times first, then smoothly to its size (as SHARP does the picture):
+        // no pixel comes out wider than the next. Its colours are premultiplied (all there or 0), so
+        // the edges need their own blending; without it (the software renderer), straight from px.
+        const int grow = 8;
+        SDL_Texture* shown = hdSprTex;
+        SDL_Rect part = from;
+        if (!hdSprBig && !hdSprBigFailed)
+        {
+            hdSprBig = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_TARGET, N * grow, N * grow);
+            const SDL_BlendMode over = SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
+                                                                  SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD);
+            if (hdSprBig && SDL_SetTextureBlendMode(hdSprBig, over)) { SDL_DestroyTexture(hdSprBig); hdSprBig = nullptr; }
+            if (hdSprBig) SDL_SetTextureScaleMode(hdSprBig, SDL_ScaleModeLinear);
+            else hdSprBigFailed = true;
+        }
+        if (hdSprBig)
+        {
+            SDL_Texture* target = SDL_GetRenderTarget(ren);
+            SDL_SetRenderTarget(ren, hdSprBig);
+            const SDL_Rect whole = { 0, 0, N, N }, big = { 0, 0, N * grow, N * grow };
+            SDL_SetTextureBlendMode(hdSprTex, SDL_BLENDMODE_NONE);
+            SDL_RenderCopy(ren, hdSprTex, &whole, &big);
+            SDL_SetTextureBlendMode(hdSprTex, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderTarget(ren, target);
+            shown = hdSprBig;
+            part = { 0, 0, s->w * grow, s->h * grow };
+        }
         // (not past the picture, when the sprite is part way out of it)
         SDL_Rect clip;
         const bool clipped = SDL_RenderIsClipEnabled(ren);
         SDL_RenderGetClipRect(ren, &clip);
         SDL_RenderSetClipRect(ren, &dst);
-        SDL_RenderCopyF(ren, hdSprTex, &from, &to);
+        SDL_RenderCopyF(ren, shown, &part, &to);
         const SDL_Rect all = { 0, 0, w, GbaH };
         SDL_RenderCopy(ren, hdFrontTex, &all, &dst);
         SDL_RenderSetClipRect(ren, clipped ? &clip : nullptr);

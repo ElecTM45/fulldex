@@ -26,7 +26,7 @@ index 2fc642f..a481447 100644
  	set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -flto")
  endif()
 diff --git a/include/mgba/gba/interface.h b/include/mgba/gba/interface.h
-index 6edb38e..33fa3f6 100644
+index 6edb38e..680f1fe 100644
 --- a/include/mgba/gba/interface.h
 +++ b/include/mgba/gba/interface.h
 @@ -17,6 +17,13 @@ CXX_GUARD_START
@@ -48,7 +48,7 @@ index 6edb38e..33fa3f6 100644
  #endif
  
 +// A sprite the game asked to have shown smaller (GBA_REG_WIDEBAND), for the frontend to draw over
-+// the picture: at (x + w / 2 - w * num / den / 2, y + h - h * num / den), w * num / den wide,
++// the picture: at (x + w / 2 - w * num / den / 2, y + h / 2 - h * num / den / 2), w * num / den wide,
 +// then front[][] blended over it (what is in front of it; the top byte is its opacity).
 +struct GBAHdSprite {
 +	int active;
@@ -64,7 +64,7 @@ index 6edb38e..33fa3f6 100644
  
  #endif
 diff --git a/include/mgba/internal/gba/io.h b/include/mgba/internal/gba/io.h
-index 2891c65..869db2e 100644
+index 2891c65..b608479 100644
 --- a/include/mgba/internal/gba/io.h
 +++ b/include/mgba/internal/gba/io.h
 @@ -59,6 +59,38 @@ enum GBAIORegisters {
@@ -95,7 +95,7 @@ index 2891c65..869db2e 100644
 +	//   Elsewhere the game's sprite simply shows at its own size.
 +	// WIDEINFO (write): 0x8000 | (tiles / 4) << 10 | first tile: the OBJs whose first tile is among
 +	//   these are the pieces of that sprite (16 colours, 1D mapping, not scaled, turned or flipped,
-+	//   128x128 at most, all of the same priority). Its bottom centre stays where it is.
++	//   128x128 at most, all of the same priority). Its centre stays where it is.
 +	GBA_REG_WIDEBAND = 0x04E,
 +	GBA_REG_WIDEMENU = 0x056,
 +	GBA_REG_WIDEMAP = 0x058,
@@ -484,7 +484,7 @@ index 4f7e9f8..f314e79 100644
  		localX = -(inY % mosaicV) * background->dmx;                                                                  \
  		localY = -(inY % mosaicV) * background->dmy;                                                                  \
 diff --git a/src/gba/renderers/video-software.c b/src/gba/renderers/video-software.c
-index c5bc37b..bdb41fd 100644
+index c5bc37b..6286954 100644
 --- a/src/gba/renderers/video-software.c
 +++ b/src/gba/renderers/video-software.c
 @@ -5,6 +5,8 @@
@@ -792,7 +792,7 @@ index c5bc37b..bdb41fd 100644
  						if (VIDEO_CHECKS && activeWindow >= MAX_WINDOW) {
  							mLOG(GBA_VIDEO, FATAL, "Out of bounds window write will occur");
  							return;
-@@ -558,6 +769,180 @@ static void GBAVideoSoftwareRendererPrepareWindow(struct GBAVideoSoftwareRendere
+@@ -558,6 +769,181 @@ static void GBAVideoSoftwareRendererPrepareWindow(struct GBAVideoSoftwareRendere
  	}
  }
  
@@ -889,7 +889,8 @@ index c5bc37b..bdb41fd 100644
 +	int row;
 +	for (row = 0; row < hd->h; ++row) {
 +		// (the line its centre falls on)
-+		int line = hd->y + hd->h - 1 - ((2 * (hd->h - 1 - row) + 1) * hd->num) / (2 * hd->den);
++		// (4 * den parts of a line: half of what the sprite loses is above it)
++		int line = hd->y + (2 * hd->h * (hd->den - hd->num) + 2 * (2 * row + 1) * hd->num) / (4 * hd->den);
 +		if (line != y) {
 +			continue;
 +		}
@@ -973,7 +974,7 @@ index c5bc37b..bdb41fd 100644
  static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* renderer, int y) {
  	struct GBAVideoSoftwareRenderer* softwareRenderer = (struct GBAVideoSoftwareRenderer*) renderer;
  
-@@ -567,6 +952,84 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -567,6 +953,84 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  		softwareRenderer->nextY = y + 1;
  	}
  
@@ -1058,7 +1059,7 @@ index c5bc37b..bdb41fd 100644
  	bool dirty = softwareRenderer->scanlineDirty[y >> 5] & (1U << (y & 0x1F));
  	if (memcmp(softwareRenderer->nextIo, softwareRenderer->cache[y].io, sizeof(softwareRenderer->nextIo))) {
  		memcpy(softwareRenderer->cache[y].io, softwareRenderer->nextIo, sizeof(softwareRenderer->nextIo));
-@@ -611,16 +1074,56 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -611,16 +1075,56 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  	CLEAN_SCANLINE(softwareRenderer, y);
  
  	mColor* row = &softwareRenderer->outputBuffer[softwareRenderer->outputBufferStride * y];
@@ -1116,7 +1117,7 @@ index c5bc37b..bdb41fd 100644
  	int spriteLayers = GBAVideoSoftwareRendererPreprocessSpriteLayer(softwareRenderer, y);
  
  	int w;
-@@ -632,16 +1135,25 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -632,16 +1136,25 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  		softwareRenderer->currentWindow = softwareRenderer->windows[w].control;
  		GBAVideoSoftwareRendererPrepareWindow(softwareRenderer);
  		for (priority = 0; priority < 4; ++priority) {
@@ -1145,7 +1146,7 @@ index c5bc37b..bdb41fd 100644
  				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
  				case 0:
  					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[2], y);
-@@ -661,7 +1173,8 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -661,7 +1174,8 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  					break;
  				}
  			}
@@ -1155,7 +1156,7 @@ index c5bc37b..bdb41fd 100644
  				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
  				case 0:
  					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[3], y);
-@@ -671,6 +1184,7 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -671,6 +1185,7 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  					break;
  				}
  			}
@@ -1163,7 +1164,7 @@ index c5bc37b..bdb41fd 100644
  		}
  	}
  
-@@ -706,7 +1220,7 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -706,7 +1221,7 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  
  	int x;
  	if (softwareRenderer->stereo) {
@@ -1172,7 +1173,7 @@ index c5bc37b..bdb41fd 100644
  			row[x] = softwareRenderer->row[x] & (M_COLOR_RED | M_COLOR_BLUE);
  			row[x] |= softwareRenderer->row[x + 1] & M_COLOR_GREEN;
  			row[x + 1] = softwareRenderer->row[x + 1] & (M_COLOR_RED | M_COLOR_BLUE);
-@@ -719,16 +1233,34 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -719,16 +1234,34 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  		}
  	} else {
  #ifdef COLOR_16_BIT
@@ -1209,7 +1210,7 @@ index c5bc37b..bdb41fd 100644
  }
  
  static void GBAVideoSoftwareRendererFinishFrame(struct GBAVideoRenderer* renderer) {
-@@ -784,7 +1316,7 @@ static void GBAVideoSoftwareRendererPutPixels(struct GBAVideoRenderer* renderer,
+@@ -784,7 +1317,7 @@ static void GBAVideoSoftwareRendererPutPixels(struct GBAVideoRenderer* renderer,
  	const mColor* colorPixels = pixels;
  	unsigned i;
  	for (i = 0; i < GBA_VIDEO_VERTICAL_PIXELS; ++i) {
@@ -1218,7 +1219,7 @@ index c5bc37b..bdb41fd 100644
  	}
  }
  
-@@ -893,14 +1425,14 @@ void GBAVideoSoftwareRendererStepWindow(struct GBAVideoSoftwareRenderer* softwar
+@@ -893,14 +1426,14 @@ void GBAVideoSoftwareRendererStepWindow(struct GBAVideoSoftwareRenderer* softwar
  
  void GBAVideoSoftwareRendererPreprocessBuffer(struct GBAVideoSoftwareRenderer* softwareRenderer) {
  	int x;
@@ -1235,7 +1236,7 @@ index c5bc37b..bdb41fd 100644
  	softwareRenderer->nWindows = 1;
  	if (GBARegisterDISPCNTIsWin0Enable(softwareRenderer->dispcnt) || GBARegisterDISPCNTIsWin1Enable(softwareRenderer->dispcnt) || GBARegisterDISPCNTIsObjwinEnable(softwareRenderer->dispcnt)) {
  		softwareRenderer->windows[0].control = softwareRenderer->winout;
-@@ -1021,7 +1553,7 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
+@@ -1021,7 +1554,7 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
  	int spriteLayers = 0;
  	if (GBARegisterDISPCNTIsObjEnable(renderer->dispcnt) && !renderer->d.disableOBJ) {
  		if (renderer->oamDirty) {
@@ -1244,7 +1245,7 @@ index c5bc37b..bdb41fd 100644
  			renderer->oamDirty = false;
  		}
  		int mosaicV = GBAMosaicControlGetObjV(renderer->mosaic) + 1;
-@@ -1040,6 +1572,18 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
+@@ -1040,6 +1573,18 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
  			if (y < sprite->y || y >= sprite->endY) {
  				continue;
  			}
@@ -1263,7 +1264,7 @@ index c5bc37b..bdb41fd 100644
  			if (GBAObjAttributesAIsMosaic(sprite->obj.a) && mosaicV > 1) {
  				localY = mosaicY;
  				if (localY < sprite->y && sprite->y < GBA_VIDEO_VERTICAL_PIXELS) {
-@@ -1058,8 +1602,13 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
+@@ -1058,8 +1603,13 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
  					continue;
  				}
  
