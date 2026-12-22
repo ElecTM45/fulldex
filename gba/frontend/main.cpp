@@ -5726,7 +5726,7 @@ struct App
         const float kx = (float)dst.w / w, ky = (float)dst.h / GbaH;
         const float r = (float)s->num / s->den;
         const SDL_Rect from = { 0, 0, s->w, s->h };
-        const SDL_FRect to = { dst.x + (s->x + s->w * (1 - r) / 2) * kx, dst.y + (s->y + s->h * (1 - r) / 2) * ky, s->w * r * kx, s->h * r * ky };
+        const SDL_FRect to = { dst.x + (s->x + s->w * (1 - r) / 2) * kx, dst.y + (s->y + s->h * (1 - r) * s->above / 2) * ky, s->w * r * kx, s->h * r * ky };
         // Grown a whole number of times first, then smoothly to its size (as SHARP does the picture):
         // no pixel comes out wider than the next. Its colours are premultiplied (all there or 0), so
         // the edges need their own blending; without it (the software renderer), straight from px.
