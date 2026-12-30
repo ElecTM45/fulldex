@@ -195,7 +195,8 @@ const std::vector<Setting>& SettingsList()
         { "zoom_level", "ZOOM DISTANCE", { { "1", "1X" }, { "1.5", "1.5X" }, { "2", "2X" }, { "99", "FARTHEST" } }, "2",
           "HOW FAR THE MAP IS SHOWN FROM: 2X SHOWS TWICE AS MUCH EACH WAY. THE ZOOM BUTTON ON THE SCREEN CHANGES IT TOO. "
           "NEEDS ZOOM AND LOOK AROUND." },
-        { "zoom_text", "AUTO ZOOM IN", onOff, "1",
+        // (A key of its own since the text and menus are drawn over the zoomed-out map at their full size: off as it comes.)
+        { "text_close", "AUTO ZOOM IN", onOff, "0",
           "ON: A TEXT BOX BRINGS A ZOOMED-OUT VIEW BACK CLOSE WHILE YOU READ IT. MENUS AND BATTLES ALWAYS DO." },
         { "day_night", "DAY AND NIGHT", onOff, "0",
           "ON: OUTDOORS FOLLOWS YOUR CLOCK: A WARM DAWN, PLAIN DAY, AN ORANGE DUSK AND A BLUE NIGHT. ONLY THE COLOURS AS THEY ARE "
@@ -776,6 +777,13 @@ struct App
     float zoomWanted = 1;        // how much more of the map is wanted (1: the plain view)
     SDL_Texture* zoomBig = nullptr; // SHARP while zoomed: the picture a whole number of times larger
     int zoomBigW = 0, zoomBigH = 0;
+    // The field's text and menus, drawn over the zoomed map at the size they have at 1x (pk_wide_ui).
+    std::vector<uint32_t> uiPix = std::vector<uint32_t>((size_t)GbaW * GbaH);
+    bool uiShown = false, uiAsked = false, uiStuck = false;
+    SDL_Texture* uiLayerTex = nullptr;
+    SDL_Texture* uiLayerBig = nullptr;
+    int uiLayerN = 0;
+    bool uiLayerPlain = false;   // (no premultiplied blending here: the software renderer)
     int wideExtra = -1;
     bool paused = false;
     Menu pause;
@@ -943,7 +951,8 @@ struct App
     // Messages and the FPS counter
     std::string toast;
     Uint32 toastUntil = 0;
-    int fpsFrames = 0, fpsShown = 0;
+    int fpsFrames = 0, fpsShown = 0, fpsRun = 0;
+    float fpsSpeed = 1;
     Uint32 fpsSince = 0;
 
     // Tests
@@ -1021,6 +1030,13 @@ struct App
         Games::MakeDir(saves);
         Games::MakeDir(states);
         set.Load(data + "/gba-settings.ini");
+        // (FPS COUNTER on once, for a copy from before it was asked for; after that, as it's left.)
+        if (set.Get("fps_asked") != "1")
+        {
+            set.values["show_fps"] = set.values["fps_asked"] = "1";
+            set.Save();
+            set.ToHost("show_fps");
+        }
         touchProfile.Load(data + "/touch-layout-gba.cfg");
         listCache = saves + "/gba-rom-list.txt";
     }
@@ -1444,7 +1460,7 @@ struct App
         for (auto& kv : artTex)
             if (kv.second) SDL_DestroyTexture(kv.second);
         artTex.clear();
-        for (SDL_Texture** t : { &uiTex, &glassTex, &bigTex, &gameTex, &hdTex, &lcdTex, &hdSprTex, &hdSprBig, &hdFrontTex, &zoomTex, &zoomHdTex })
+        for (SDL_Texture** t : { &uiTex, &glassTex, &bigTex, &gameTex, &hdTex, &lcdTex, &hdSprTex, &hdSprBig, &hdFrontTex, &zoomTex, &zoomHdTex, &uiLayerTex, &uiLayerBig })
             if (*t)
             {
                 SDL_DestroyTexture(*t);
@@ -1679,12 +1695,26 @@ struct App
     double zoomCost = 0, zoomCostMax = 0, zoomDrawCost = 0;   // ms in pk_wide_view and DrawZoom (test log)
     void ZoomFrame(bool shown)
     {
-        zoomShown = false;
+        zoomShown = uiShown = false;
         // (FREE FLIGHT: drawn through WIDE's view at any zoom, 1x too, as PokeDaisy's EXPAND does: its smooth camera moves
         // the map evenly, where the game steps it a tile at a time.)
         const bool flying = FlightView();
-        if (!ZoomOn() && !flying) return;
+        if (!ZoomOn() && !flying) { pk_wide_ui_split(0); uiAsked = false; return; }
         const int e = std::max(0, wideExtra);
+        // The frame's text and menus, if it was drawn without them: over the zoomed map by DrawUiLayer, else back in the picture.
+        const int ui = shown ? pk_wide_ui(uiPix.data()) : -1;
+        uiShown = ui > 0;
+        struct AtEnd
+        {
+            App& a; int e; bool shown, flying;
+            ~AtEnd()
+            {
+                if (!shown) return;
+                if (a.uiShown && !a.zoomShown) { a.UiInto(a.video.data() + e, MaxW); a.uiShown = false; }
+                a.uiAsked = a.zoomShown && !flying;
+                pk_wide_ui_split(a.uiAsked);
+            }
+        } atEnd{ *this, e, shown, flying };
         for (int y = 0; y < GbaH; y++)
             memcpy(frame240.data() + (size_t)y * GbaW, video.data() + (size_t)y * MaxW + e, GbaW * 4);
         int ow = 0, oh = 0;
@@ -1698,7 +1728,19 @@ struct App
             zoomWanted = std::max(1.0f, (float)atof(zoomSetting.c_str()));
         }
         camera.level = ZoomOn() ? camera.LevelFor(zoomWanted) : 0;
-        camera.zoomOnText = set.Get("zoom_text") == "1";
+        // (Menus and text go over the map at their own size (DrawUiLayer), so they needn't bring the view close - unless
+        // this game's can't be told from its map.)
+        if (pk_wide_scene() != PK_WIDE_SCENE_TEXT) uiStuck = false;
+        else if (shown && uiAsked && ui < 0) uiStuck = true;
+        camera.zoomOnText = uiStuck || set.Get("text_close") == "1";
+        // (A room, a small cave: no farther than it fills the screen. A map with others beside it never ends there.)
+        int mapW = 0, mapH = 0;
+        const int beside = pk_wide_map_size(&mapW, &mapH);
+        if (beside >= 0)
+        {
+            const float fills = std::min(mapW * 16.0f / GbaW, mapH * 16.0f / GbaH);
+            camera.limit = beside > 0 ? 99.0f : fills < 1.1f ? 1.0f : fills;
+        }
         const int dirs = pads.Dirs();
         camera.walking = !paused && ((GameKeys() & 0xF0) != 0 || dirs);
         float sx = pads.Axis(SDL_CONTROLLER_AXIS_RIGHTX) / 32767.0f, sy = pads.Axis(SDL_CONTROLLER_AXIS_RIGHTY) / 32767.0f;
@@ -1759,13 +1801,33 @@ struct App
         // The widescreen patch's own picture where the window covers it: the game's real pixels, its sides included,
         // all but the outermost 8 columns each side (a hack's patch can leave a strip of repeated tiles there,
         // Monomyth's left edge; WIDE's rebuild of the map is right there).
+        // (Not over the field: a widened game still hasn't its neighbour maps' people there, who vanished on getting near.)
+        const int sc = pk_wide_scene();
         const int trim = e > 0 ? std::min(8, e) : 0;
         const int x0 = std::max(w.x, -e + trim), x1 = std::min(w.x + w.w, GbaW + e - trim), y0 = std::max(w.y, 0), y1 = std::min(w.y + w.h, GbaH);
-        if (x1 > x0)
+        if (x1 > x0 && sc != PK_WIDE_SCENE_FIELD && sc != PK_WIDE_SCENE_TEXT)
             for (int y = y0; y < y1; y++)
                 memcpy(zoomBuf.data() + (size_t)(y - w.y) * w.w + (x0 - w.x), video.data() + (size_t)y * MaxW + x0 + e, (size_t)(x1 - x0) * 4);
         zoomWin = w;
         zoomShown = true;
+    }
+
+    // The text layer laid straight into a picture (its (0, 0) at `to`).
+    void UiInto(uint32_t* to, int stride) const
+    {
+        for (int y = 0; y < GbaH; y++)
+            for (int x = 0; x < GbaW; x++)
+            {
+                const uint32_t p = uiPix[(size_t)y * GbaW + x], a = p >> 24;
+                uint32_t& d = to[(size_t)y * stride + x];
+                if (a == 255) d = p;
+                else if (a)
+                {
+                    uint32_t o = d & 0xFF000000u;
+                    for (int k = 0; k < 24; k += 8) o |= (((p >> k & 255) * a + (d >> k & 255) * (255 - a)) / 255) << k;
+                    d = o;
+                }
+            }
     }
 
     bool FlightView() const { return flightRec && pkWide && pk_flight_state() != PK_FLIGHT_IDLE; }
@@ -1806,19 +1868,21 @@ struct App
 
     // ZOOM's addresses for this game: by its CRC, or from the table a game built for FullDex carries: "FULLDEX-ZOOM-1",
     // how many values follow, then PK_WIDE_*'s in their order (the camera pan's own address, not how far it is), the object shown
-    // smaller (its graphics id, num, den) and gTimeBlend's address.
+    // smaller (its graphics id, num, den), gTimeBlend's address and pk_wide_berries' values.
     void ZoomTable(const std::vector<uint8_t>& r)
     {
         const uint32_t crc = doCrc32(r.data(), r.size());
         static const char mark[16] = "FULLDEX-ZOOM-1";
         const auto at = std::search(r.begin(), r.end(), mark, mark + sizeof mark);
         const size_t from = at - r.begin() + sizeof mark;
-        int32_t v[PK_WIDE_ADDRS + 4] = {};
+        int32_t v[PK_WIDE_ADDRS + 13] = {};
         auto word = [&](size_t i) { return (uint32_t)r[i] | (uint32_t)r[i + 1] << 8 | (uint32_t)r[i + 2] << 16 | (uint32_t)r[i + 3] << 24; };
         bool own = at != r.end() && from + 4 + sizeof v <= r.size() && word(from) >= PK_WIDE_ADDRS + 4;
         if (own)
         {
-            for (size_t i = 0; i < PK_WIDE_ADDRS + 4; i++) v[i] = (int32_t)word(from + 4 + i * 4);
+            // (The berry plants' came later: a game without them leaves 0.)
+            const size_t n = std::min<size_t>(word(from), PK_WIDE_ADDRS + 13);
+            for (size_t i = 0; i < n; i++) v[i] = (int32_t)word(from + 4 + i * 4);
             v[PK_WIDE_PAN_OFF] -= v[PK_WIDE_CAMERA_OFFSET];
             // (In pokeemerald-expansion's family, as Emerald Imperium.)
             own = pk_wide_add_derived(crc, 0x9C31CC4B, v, PK_WIDE_ADDRS) != 0;
@@ -1831,6 +1895,8 @@ struct App
         });
         pkWide = pk_wide_configure(crc) != 0;
         if (own && pkWide) pk_wide_extras(v[PK_WIDE_ADDRS], v[PK_WIDE_ADDRS + 1], v[PK_WIDE_ADDRS + 2], (uint32_t)v[PK_WIDE_ADDRS + 3]);
+        if (own && pkWide) pk_wide_berries(v + PK_WIDE_ADDRS + 4);
+        pk_wide_cache(2); // (the map kept between frames, only what changed drawn again: the same picture in half the time)
     }
 
     void RunFrame(bool sound, bool ff = false, bool shown = true)
@@ -1880,7 +1946,8 @@ struct App
             if (k && set.Get("ff_mute") == "0") ffMusic.Request(k);
         }
         Sound(sound, ff);
-        fpsFrames++;
+        fpsFrames += shown; // (the pictures shown: fast forward runs several frames for each)
+        fpsRun++;
         gameFrames++;
 #ifdef GBAW_EMBEDDED
         autoStatePlayed = true;
@@ -2095,7 +2162,7 @@ struct App
 #endif
         if (IsSettingsPage())
         {
-            static const char* const display[] = { "widescreen", "fullscreen", "scaling", "hd_filter", "lcd", "colour", "zoom", "zoom_level", "zoom_text", "day_night", "follower", "nav_style", "repel_prompt", "show_fps" };
+            static const char* const display[] = { "widescreen", "fullscreen", "scaling", "hd_filter", "lcd", "colour", "zoom", "zoom_level", "text_close", "day_night", "follower", "nav_style", "repel_prompt", "show_fps" };
             static const char* const sound[] = { "volume", "ff_mute" };
             static const char* const controls[] = { "gba_start", "buttons", "fast_lock", "ff_speed", "fast_button", "auto_state", "auto_resume" };
             static const char* const gameplay[] = { "instant_text", "reusable_tms", "no_hms", "exp_share", "shiny_alert", "item_popups", "move_advice", "egg_preview", "level_cap", "run_indoors", "wild_encounters", "shiny_odds", "battle_speed", "text_speed", "bike_speed", "surf_speed", "fly_on", "flight_clouds" };
@@ -4536,7 +4603,7 @@ struct App
         using namespace GbaGlass;
         static const struct { const char* key; int icon; } icons[] = {
             { "widescreen", IC_RATIO }, { "fullscreen", IC_FULLSCREEN }, { "scaling", IC_EXPAND }, { "hd_filter", IC_SPARKLE },
-            { "lcd", IC_GRID }, { "colour", IC_MONITOR }, { "zoom", IC_EXPAND }, { "zoom_level", IC_EXPAND }, { "zoom_text", IC_EXPAND }, { "repel_prompt", IC_INFO }, { "show_fps", IC_GAUGE }, { "volume", IC_SPEAKER }, { "ff_mute", IC_FAST },
+            { "lcd", IC_GRID }, { "colour", IC_MONITOR }, { "zoom", IC_EXPAND }, { "zoom_level", IC_EXPAND }, { "text_close", IC_EXPAND }, { "repel_prompt", IC_INFO }, { "show_fps", IC_GAUGE }, { "volume", IC_SPEAKER }, { "ff_mute", IC_FAST },
             { "gba_start", IC_PAD }, { "buttons", IC_PAD }, { "ff_speed", IC_FAST }, { "fast_button", IC_FAST }, { "fast_lock", IC_FAST },
             { "auto_state", IC_SAVE }, { "auto_resume", IC_LOAD },
             { "instant_text", IC_INFO }, { "reusable_tms", IC_CHIP }, { "no_hms", IC_CHIP }, { "exp_share", IC_POKEBALL }, { "shiny_alert", IC_SPARKLE }, { "item_popups", IC_INFO }, { "move_advice", IC_INFO }, { "egg_preview", IC_POKEBALL }, { "level_cap", IC_CHIP }, { "run_indoors", IC_FAST }, { "wild_encounters", IC_GLOBE }, { "shiny_odds", IC_SPARKLE }, { "battle_speed", IC_FAST }, { "text_speed", IC_FAST }, { "bike_speed", IC_FAST }, { "surf_speed", IC_FAST }, { "day_night", IC_SPARKLE }, { "follower", IC_POKEBALL }, { "nav_style", IC_GRID } };
@@ -5787,6 +5854,57 @@ struct App
         if (lcd) DrawLcd(dst, w.w, w.h);
     }
 
+    // The field's text boxes, menus and signs over the zoomed map, where and as large as they are at 1x.
+    void DrawUiLayer()
+    {
+        int ow = 0, oh = 0;
+        SDL_GetRendererOutputSize(ren, &ow, &oh);
+        const std::string scaling = set.Get("scaling");
+        float scale = std::min(ow / (float)GbaW, oh / (float)GbaH);
+        if (scaling == "whole") scale = std::max(1.0f, std::floor(scale));
+        const SDL_FRect to = { (ow - GbaW * scale) / 2, (oh - GbaH * scale) / 2, GbaW * scale, GbaH * scale };
+        const bool colour = set.Get("colour") == "1";
+        if (colour && colourLut.empty()) BuildColourLut();
+        for (uint32_t& p : uiPix)
+        {
+            const uint32_t a = p >> 24;
+            if (!a) continue;
+            if (colour) p = (p & 0xFF000000u) | (colourLut[((p >> 3) & 31) | (((p >> 11) & 31) << 5) | (((p >> 19) & 31) << 10)] & 0xFFFFFFu);
+            if (a < 255 && !uiLayerPlain) p = a << 24 | ((p >> 16 & 255) * a / 255) << 16 | ((p >> 8 & 255) * a / 255) << 8 | (p & 255) * a / 255;
+        }
+        if (!uiLayerTex)
+        {
+            uiLayerTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, GbaW, GbaH);
+            if (!uiLayerTex) return;
+            SDL_SetTextureScaleMode(uiLayerTex, SDL_ScaleModeNearest);
+        }
+        SDL_UpdateTexture(uiLayerTex, nullptr, uiPix.data(), GbaW * 4);
+        // A whole number of times first, then smoothly to its size (as SHARP), its colours premultiplied so the edges stay clean.
+        const int n = std::max(1, std::min((int)std::ceil(scale - 0.001f), maxTex / GbaW));
+        if (!uiLayerPlain && (!uiLayerBig || uiLayerN != n))
+        {
+            if (uiLayerBig) SDL_DestroyTexture(uiLayerBig);
+            uiLayerN = n;
+            uiLayerBig = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_TARGET, GbaW * n, GbaH * n);
+            const SDL_BlendMode over = SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
+                                                                  SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD);
+            if (uiLayerBig && SDL_SetTextureBlendMode(uiLayerBig, over)) { SDL_DestroyTexture(uiLayerBig); uiLayerBig = nullptr; }
+            if (uiLayerBig) SDL_SetTextureScaleMode(uiLayerBig, SDL_ScaleModeLinear);
+            else uiLayerPlain = true;
+        }
+        if (uiLayerPlain)
+        {
+            SDL_SetTextureBlendMode(uiLayerTex, SDL_BLENDMODE_BLEND);
+            SDL_RenderCopyF(ren, uiLayerTex, nullptr, &to);
+            return;
+        }
+        SDL_SetTextureBlendMode(uiLayerTex, SDL_BLENDMODE_NONE);
+        SDL_SetRenderTarget(ren, uiLayerBig);
+        SDL_RenderCopy(ren, uiLayerTex, nullptr, nullptr);
+        SDL_SetRenderTarget(ren, nullptr);
+        SDL_RenderCopyF(ren, uiLayerBig, nullptr, &to);
+    }
+
     // A sprite the game asked to have shown smaller (mGBA's GBAHdSprite; the picture was drawn without
     // it): over the picture at `dst`, at the screen's own resolution, so none of its pixels is lost.
     void DrawHdSprite(const SDL_Rect& dst, int w, bool colour)
@@ -5871,6 +5989,7 @@ struct App
         {
             const uint64_t t0 = SDL_GetPerformanceCounter();
             DrawZoom();
+            if (uiShown) DrawUiLayer();
             zoomDrawCost = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
             return;
         }
@@ -6260,10 +6379,12 @@ struct App
             if (now - fpsSince >= 1000)
             {
                 fpsShown = (int)lround(fpsFrames * 1000.0 / std::max<Uint32>(1, now - fpsSince));
-                fpsFrames = 0;
+                fpsSpeed = (float)(fpsRun * 1000.0 / std::max<Uint32>(1, now - fpsSince) / Fps);
+                fpsFrames = fpsRun = 0;
                 fpsSince = now;
             }
-            const std::string f = std::to_string(fpsShown) + " FPS";
+            std::string f = std::to_string(fpsShown) + " FPS";
+            if (fpsSpeed > 1.2f) { char t[16]; snprintf(t, sizeof t, "  X%.1f", fpsSpeed); f += t; } // (fast forward)
             int fpsX = 2, fpsY = 2;
 #ifdef __ANDROID__
             fpsX = std::max(2, ui.w / 20);

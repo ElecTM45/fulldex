@@ -116,6 +116,10 @@ int pk_wide_add_derived(uint32_t crc, uint32_t baseCrc, const int32_t* a, int n)
  * forgets it): the object graphics id its host shows at num/den of its size, its feet in place (0 = none), and its
  * gTimeBlend, by which the connected maps' own tilesets get the time of day's light (0 = none). */
 void pk_wide_extras(int gfx, int num, int den, uint32_t timeBlend);
+/** (FullDex) Berry plants the game hasn't spawned, drawn as they are in the save: the berry tree's graphics id, where its
+ * template keeps the tree's number, SaveBlock1.berryTrees, gBerries (address, entry size, its picture table and palette
+ * table), the graphics id of each stage, a tree's size in the save. After pk_wide_configure, as pk_wide_extras. */
+void pk_wide_berries(const int32_t v[9]);
 
 /** (FullDex) Decompresses a tileset's tiles that aren't LZ77 (expansion's "smol"): the bytes written, 0 if it can't. */
 void pk_wide_tiles_decoder(uint32_t (*decode)(const uint8_t* src, size_t avail, uint8_t* dst, uint32_t cap));
@@ -242,6 +246,13 @@ int pk_wide_scene(void);
  * 1 and its group / number, or 0 (no map there, or no camera yet). */
 int pk_wide_map_at(int sx, int sy, int* group, int* num);
 int pk_wide_map_cam(int* x, int* y);
+/** FullDex: on, the field's frames are drawn without their text boxes, menus and signs (and the sprites that go with them),
+ * from the next frame on. */
+void pk_wide_ui_split(int on);
+/** FullDex: those of the frame just drawn, 240 x 160, 0 where there's nothing; the alpha is how solid. 0 = none left out. */
+int pk_wide_ui(uint32_t* out);
+/** FullDex: the current map's size in metatiles; returns how many maps are beside it, or -1 (no map on screen). */
+int pk_wide_map_size(int* w, int* h);
 void pk_wide_flight_debug(char* out, int n);
 
 /** DAY AND NIGHT: tints the map's BG palettes (0-12) and the sprites' by r / g / b (256 = as is) from the next frame

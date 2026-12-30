@@ -38,6 +38,7 @@ public:
     float stickX = 0, stickY = 0; // the right stick, -1..1 (right / down positive)
     bool walking = false;      // a direction is held
     bool zoomOnText = true;    // AUTO ZOOM IN: a text box pulls in to 1x
+    float limit = 99;          // no farther than this many times 1x (a small map)
     bool lookAround = true;    // LOOK AROUND off: the stick does nothing
 
     // Screen pixels per GBA pixel for each zoom step, 1x first.
@@ -75,6 +76,7 @@ public:
         lookX = lookY = 0;
         lastNanos = 0;
         tweenTarget = 0;
+        dark = false;
     }
 
     // Whether the window is the plain 1x one on the player (nothing to draw past the game's own picture).
@@ -96,17 +98,20 @@ public:
         // (A fade decides nothing; nor does a picture over the field, FireRed's map preview.)
         if (scene == SCENE_FADE || scene == SCENE_OVERLAY) {}
         else if (wantsClose) closeOverSince = 0;
-        else if (closeOverSince == 0) closeOverSince = now;
+        else if (closeOverSince == 0) closeOverSince = dark ? now - ReturnDelayNanos : now;
         const bool close = closeOverSince == 0 || now - closeOverSince < ReturnDelayNanos;
-        const float target = close ? fit : steps[std::clamp(level, 0, (int)steps.size() - 1)];
+        const float target = close ? fit : std::max(steps[std::clamp(level, 0, (int)steps.size() - 1)], fit / std::max(1.0f, limit));
+        // (What changed while the screen was black - another map, a menu screen, back from one - is there at once.)
+        if (scene == SCENE_FADE) dark = true;
         // A timed ease-in-out in log space: a pull-in at the pace of what's coming, the way back out slower.
         if (target != tweenTarget)
         {
             tweenFrom = scale <= 0 ? target : scale;
             tweenTarget = target;
             tweenStart = now;
-            tweenNanos = scale <= 0 ? 0 : target > tweenFrom ? (scene == SCENE_BATTLE_START ? PullInBattleNanos : PullInNanos) : ZoomOutNanos;
+            tweenNanos = scale <= 0 || dark ? 0 : target > tweenFrom ? (scene == SCENE_BATTLE_START ? PullInBattleNanos : PullInNanos) : ZoomOutNanos;
         }
+        if (scene != SCENE_FADE) dark = false;
         const float p = tweenNanos <= 0 ? 1.0f : std::clamp((float)(now - tweenStart) / (float)tweenNanos, 0.0f, 1.0f);
         scale = tweenFrom * std::pow(tweenTarget / tweenFrom, p * p * (3 - 2 * p));
         if (std::fabs(scale - target) < 0.002f) scale = target;
@@ -187,6 +192,7 @@ private:
     float scale = 0, lookX = 0, lookY = 0;
     int64_t lastNanos = 0, closeOverSince = 0, tweenStart = 0, tweenNanos = 0;
     float tweenFrom = 0, tweenTarget = 0;
+    bool dark = false; // the last frames were black
 
     void Spring(float tx, float ty, float dt, float tau)
     {

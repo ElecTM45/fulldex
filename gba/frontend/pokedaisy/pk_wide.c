@@ -142,6 +142,12 @@ static int32_t C[PK_WIDE_CONFIG_SIZE];
 static struct { int gfx, num, den; uint32_t timeBlend; } extras;
 static uint32_t (*tilesDecoder)(const uint8_t* src, size_t avail, uint8_t* dst, uint32_t cap);
 
+static struct { int gfx, idOff, treesOff; uint32_t berries; int size, picsOff, palsOff; uint32_t gfxTable; int treeSize; } berry;
+void pk_wide_berries(const int32_t v[9]) {
+    berry.gfx = v[0]; berry.idOff = v[1]; berry.treesOff = v[2]; berry.berries = (uint32_t) v[3];
+    berry.size = v[4]; berry.picsOff = v[5]; berry.palsOff = v[6]; berry.gfxTable = (uint32_t) v[7]; berry.treeSize = v[8];
+}
+
 void pk_wide_extras(int gfx, int num, int den, uint32_t timeBlend) {
     bool ok = gfx > 0 && num > 0 && num <= den && den <= 16;
     extras.gfx = ok ? gfx : 0;
@@ -382,6 +388,16 @@ static void addGhost(struct Snap* s, uint32_t sb1, uint32_t t, int ox, int oy, i
     // at +1 (Rogue).
     int kind = C[PK_WIDE_TEMPLATE_KIND];
     int gfx = kind == 1 ? (int) r16(t + 2) : (int) (r8(t + 1) | (kind == 3 ? r8(t + 2) << 8 : C[PK_WIDE_OBJ_GFX_TABLES] ? r8(t + 3) << 8 : 0));
+    // A berry plant (pk_wide_berries): what grows there and how far along, as SetBerryTreeGraphics has it.
+    uint32_t plant = 0;
+    int stage = 0;
+    if (berry.gfx && gfx == berry.gfx) {
+        uint32_t tree = sb1 + (uint32_t) (berry.treesOff + berry.treeSize * (int) (r16(t + (uint32_t) berry.idOff) & 0xFF));
+        stage = (int) (r8(tree + 1) & 7) - 1;
+        if (stage < 0) return;   // nothing planted
+        plant = berry.berries + (uint32_t) berry.size * (r8(tree) & 0x7F);
+        gfx = (int) r8(berry.gfxTable + (uint32_t) stage);
+    }
     uint32_t info = ghostInfo(sb1, gfx);
     int w = s16(info + 8), h = s16(info + 0xA);
     if (!info || w <= 0 || h <= 0 || w > 64 || h > 64 || (w & 7) || (h & 7)) return;
@@ -390,6 +406,10 @@ static void addGhost(struct Snap* s, uint32_t sb1, uint32_t t, int ox, int oy, i
     int dir = seen ? seen->dir : C[PK_WIDE_OBJ_FACING] ? (int) r8((uint32_t) C[PK_WIDE_OBJ_FACING] + r8(t + 9)) : 1;   // 1 S 2 N 3 W 4 E
     if (dir < 1 || dir > 4) dir = 1;
     int frame = inanimate ? 0 : dir == 2 ? 1 : dir == 3 || dir == 4 ? 2 : 0;   // the walking sheet's standing frames
+    if (plant) {
+        images = r32(plant + (uint32_t) berry.picsOff);
+        frame = (int) r16(r32(r32(info + 0x18) + 4 * (uint32_t) stage));   // the first frame of the stage's animation
+    }
     uint32_t bytes = (uint32_t) (w * h / 2);
     uint32_t img = r32(images + 8 * (uint32_t) frame);
     bool hflip = frame == 2 && dir == 4;
@@ -411,6 +431,7 @@ static void addGhost(struct Snap* s, uint32_t sb1, uint32_t t, int ox, int oy, i
     g->hflip = hflip;
     g->prio = C[PK_WIDE_ELEVATION_PRIO] ? (int) (r8((uint32_t) C[PK_WIDE_ELEVATION_PRIO] + (r8(t + 8) & 15)) & 3) : 2;
     g->palTag = r16(info + 2);
+    if (plant) g->palTag = r16((uint32_t) C[PK_WIDE_OBJ_PALETTES] + 8 * (r8(r32(plant + (uint32_t) berry.palsOff) + (uint32_t) stage) - 2) + 4);
     g->shrunk = extras.gfx && gfx == extras.gfx;
 }
 
@@ -1155,6 +1176,9 @@ void pk_wide_lines(int on) {
 // pk_wide_later: the cached view's drawing, running beside the next frame until that frame's lines start to be recorded.
 static void (*laterJoin)(void);
 
+static void uiBegin(struct GBAVideoRenderer* r);
+static void uiEnd(struct GBAVideoRenderer* r);
+
 static void hookDrawScanline(struct GBAVideoRenderer* r, int y) {
     if (y == 0) {
         if (laterJoin) laterJoin();
@@ -1190,9 +1214,9 @@ static void hookDrawScanline(struct GBAVideoRenderer* r, int y) {
         }
         lineOamOf[y] = (uint8_t) (lineOamN - 1);
     }
-    if (y == 0) { followBegin(r); rideBegin(r); partnerBegin(r); flyBegin(r); }
+    if (y == 0) { followBegin(r); rideBegin(r); partnerBegin(r); flyBegin(r); uiBegin(r); }
     origDrawScanline(r, y);
-    if (y == PK_WIDE_H - 1) { flyEnd(r); partnerEnd(r); rideEnd(r); followEnd(r); }
+    if (y == PK_WIDE_H - 1) { uiEnd(r); flyEnd(r); partnerEnd(r); rideEnd(r); followEnd(r); }
 }
 
 static void hookScanlines(struct GBA* gba) {
@@ -1556,6 +1580,7 @@ struct Piece {
     bool hflip, vflip;
     bool copy;                               // a weather sprite repeated past the screen: margins only
     int rot, mat;                            // OAM affine mode (0 none, 1 affine, 3 double-size) and matrix
+    bool ui;                                 // FullDex: part of the text layer (pk_wide_ui), not of the map
     int dx, dy, uw, uh;                      // shown smaller (pk_wide_extras; uw 0: not): the whole sprite's box, from x, y
 };
 
@@ -1607,6 +1632,17 @@ static void hardwareWrap(struct Piece* p) {
 
 /** The OAM entries the game would build if the screen were wider, front first (BuildOamBuffer +
  * AddSubspritesToOamBuffer), positions kept as s16 instead of OAM's 9 / 8 bits. */
+/** FullDex: a sprite that goes with the text boxes (an item's icon, a list's arrows, a Pokémon's picture): in front of
+ * everything, placed on the screen and not on the map, and none of the weather's. */
+static bool uiSprite(const uint8_t* sp, uint32_t flags, uint32_t a2) {
+    if ((flags & 2) || ((a2 >> 10) & 3) != 0) return false;
+    uint32_t tmpl = (uint32_t) le16(sp + 0x14) | (uint32_t) le16(sp + 0x16) << 16;
+    uint32_t tag = tmpl ? r16(tmpl) : 0;
+    return tag < WEATHER_TAG_FIRST || tag > WEATHER_TAG_LAST;
+}
+
+static bool uiHidden;   // the frame just drawn has no text layer in it (uiBegin)
+
 static int buildPieces(const struct Snap* s, struct Piece* out) {
     int nspr = C[PK_WIDE_MAX_SPRITES];
     bool offscreen[SPRITES_CAP] = { false };   // sprites the game hid only for being off screen
@@ -1646,6 +1682,7 @@ static int buildPieces(const struct Snap* s, struct Piece* out) {
         struct Piece base = { .tile = (int) (a2 & 0x3FF), .prio = (int) ((a2 >> 10) & 3), .pal = (int) (a2 >> 12),
                               .mode = (int) ((a0 >> 10) & 3), .hflip = !(rot & 1) && (a1 & 0x1000), .vflip = !(rot & 1) && (a1 & 0x2000),
                               .copy = false, .rot = rot, .mat = (int) ((a1 >> 9) & 31) };
+        base.ui = uiSprite(sp, fl, a2);
         uint32_t tables = (uint32_t) sp[0x18] | (uint32_t) sp[0x19] << 8 | (uint32_t) sp[0x1A] << 16 | (uint32_t) sp[0x1B] << 24;
         int mode = sp[0x42] >> 6;
         uint32_t table = tables && mode ? tables + 8 * (uint32_t) (sp[0x42] & 0x3F) : 0;
@@ -1870,7 +1907,11 @@ static bool holeLeft;   // pk_wide_hole: the host puts the frame's own pixels in
 // the more so the bigger the window. Only an ordinary field frame goes through it (cacheReady); anything else
 // takes the full rebuild, and the two give the same pixels. Water and flowers change tiles every few frames: those
 // cells are redrawn a few a frame (CACHE_STALE_CELLS), so in the margins an animation can run a few frames late.
+#ifndef PK_WIDE_NO_GUARD
 #define RING_PX 512
+#else
+#define RING_PX 1024   // (FullDex: a power of two past the widest window, PK_WIDE_MAX_VIEW_W)
+#endif
 #define RING_CELLS (RING_PX / 8)
 #define CACHE_STALE_CELLS 64
 static uint32_t ringPx[RING_PX][RING_PX];   // the BGs' colour at a world pixel
@@ -1881,6 +1922,7 @@ struct RingCell {
     uint16_t e[3];
     const void* f;
     bool stale;
+    uint32_t seen;   // (FullDex) the last cached view it was in: what was written since isn't known for one that wasn't
 };
 static struct RingCell ringCells[RING_CELLS][RING_CELLS];
 static uint32_t ringStamp = 1, ringKey;
@@ -2156,7 +2198,7 @@ static void drawObjects(const struct Snap* s, int cx, int cy, int x0, int y0, in
     const uint16_t* oam = G->video.oam.raw;
     const struct Piece* p = pieces[shown];
     for (int i = 0; i < npieces[shown]; i++) {
-        if (p[i].mode == 2) continue;   // an OBJ window shape, not drawn
+        if (p[i].mode == 2 || (p[i].ui && uiHidden)) continue;   // an OBJ window shape, not drawn
         int sw = p[i].w, sh = p[i].h;
         int bw = p[i].rot == 3 ? 2 * sw : sw, bh = p[i].rot == 3 ? 2 * sh : sh;   // the box it covers on screen
         int ox = p[i].x, oy = p[i].y;
@@ -2763,6 +2805,7 @@ int pk_wide_frame_h(void) { return gbGame ? PK_WIDE_GB_H : PK_WIDE_H; }
 
 int pk_wide_configure(uint32_t crc) {
     pk_wide_extras(0, 0, 0, 0);
+    pk_wide_berries((const int32_t[9]) { 0 });
     lastFault = 0;
     gbGame = crc && pk_wide_gb_configure(crc);
     if (gbGame) {
@@ -4250,6 +4293,8 @@ static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out
         memcpy(ringPal, P, sizeof(ringPal));
         ringStamp++;
     }
+    static uint32_t views;
+    views++;
     int staleLeft = cacheMode == 2 ? 1 << 30 : CACHE_STALE_CELLS;
     int c0 = (cx + v.x) >> 3, c1 = (cx + v.x + v.w - 1) >> 3, r0 = (cy + v.y) >> 3, r1 = (cy + v.y + v.h - 1) >> 3;
     for (int r = r0; r <= r1; r++) {
@@ -4264,7 +4309,8 @@ static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out
             uint16_t e[3];
             const struct Foreign* f;
             cellEntries(s, c * 8, r * 8, enabled, e, &f);
-            bool fresh = cell->stamp != ringStamp || cell->x != c || cell->y != r || cell->f != f || memcmp(cell->e, e, sizeof(e));
+            bool fresh = cell->seen + 1 != views || cell->stamp != ringStamp || cell->x != c || cell->y != r || cell->f != f || memcmp(cell->e, e, sizeof(e));
+            cell->seen = views;
             if (!fresh) {
                 if (cellWritten(e, f, enabled)) cell->stale = true;
                 if (!cell->stale || staleLeft <= 0) continue;
@@ -4320,6 +4366,147 @@ static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out
 }
 #endif
 
+
+// --- FullDex: the text layer apart (pk_wide_ui) ---------------------------------------------------------
+//
+// Zoomed out, a menu or a text box drawn with the map would be as small as the map, so the camera had to pull in for each.
+// Instead, while asked for (pk_wide_ui_split), the field's frames are drawn without BG0 (every Gen 3 field's text, menus
+// and area signs) and without the sprites that go with it (uiSprite), and those come out as a picture of their own, which
+// the host draws over the map at the size it has at 1x.
+static bool uiWanted;
+#define UI_OAM 32
+static uint16_t uiOam[UI_OAM][3];
+static int uiOamAt[UI_OAM], uiOamN;
+
+void pk_wide_ui_split(int on) { uiWanted = on != 0; }
+
+static void uiBegin(struct GBAVideoRenderer* r) {
+    if (uiHidden) r->disableBG[0] = false;
+    uiHidden = false;
+    uiOamN = 0;
+    if (!uiWanted || !hookGba || !configured || gbGame || flyOn || lineIoFrames < 2) return;
+    if (lastScene != PK_WIDE_SCENE_FIELD && lastScene != PK_WIDE_SCENE_TEXT) return;
+    G = hookGba;
+    R = G->memory.io;
+    // Only as the field has it: tiled BGs, BG0 in front of all, no battle on its way.
+    if (io(0) & 0x87 || (io(0x08) & 3) != 0 || transitionRunning()) return;
+    if (!fieldDisplay()) return;
+    uiHidden = true;
+    r->disableBG[0] = true;
+    if (prev < 0 || !snaps[prev].ok) return;
+    static struct Piece list[256];
+    int n = buildPieces(&snaps[prev], list);
+    uint16_t* oam = G->video.oam.raw;
+    for (int i = 0; i < n && uiOamN < UI_OAM; i++) {
+        if (!list[i].ui) continue;
+        for (int k = 0; k < 128; k++) {
+            uint16_t* o = &oam[k * 4];
+            if (oamHidden(o[0]) || (o[1] & 0x1FF) != (list[i].x & 0x1FF) || (o[0] & 0xFF) != (list[i].y & 0xFF) || (o[2] & 0x3FF) != list[i].tile) continue;
+            memcpy(uiOam[uiOamN], o, sizeof(uiOam[0]));
+            uiOamAt[uiOamN++] = k;
+            o[0] = (uint16_t) ((o[0] & ~0x300) | 0x200);   // hidden
+            origWriteOAM ? origWriteOAM(r, (uint32_t) k * 4) : r->writeOAM(r, (uint32_t) k * 4);
+            break;
+        }
+    }
+}
+
+static void uiEnd(struct GBAVideoRenderer* r) {
+    r->disableBG[0] = false;
+    for (int i = 0; i < uiOamN; i++) {
+        hookGba->video.oam.raw[uiOamAt[i] * 4] = uiOam[i][0];
+        origWriteOAM ? origWriteOAM(r, (uint32_t) uiOamAt[i] * 4) : r->writeOAM(r, (uint32_t) uiOamAt[i] * 4);
+    }
+}
+
+int pk_wide_ui(uint32_t* out) {
+    if (!uiHidden || !hookGba) return 0;
+    G = hookGba;
+    const uint8_t* vram = (const uint8_t*) G->video.vram;
+    bool any = false;
+    memset(out, 0, PK_WIDE_W * PK_WIDE_H * sizeof(uint32_t));
+    for (int y = 0; y < PK_WIDE_H; y++) {
+        useLine(y);
+        int disp = io(0), cnt = io(0x08), bld = io(0x50);
+        if (!(disp & 0x100)) continue;
+        int eva = io(0x52) & 0x1F;
+        uint32_t through = ((bld >> 6) & 3) == 1 && (bld & 1) && eva < 16 ? (uint32_t) (eva * 255 / 16) << 24 : 0xFF000000u;
+        uint32_t* row = out + y * PK_WIDE_W;
+        for (int x = 0; x < PK_WIDE_W;) {
+            uint16_t e;
+            int bx, by;
+            if (!bgEntry(0, x, y, &e, &bx, &by)) break;
+            int first = bx & 7, n = 8 - first < PK_WIDE_W - x ? 8 - first : PK_WIDE_W - x;
+            int ty = e & 0x800 ? 7 - (by & 7) : by & 7;
+            bool deep = cnt & 0x80;
+            uint32_t off = ((cnt >> 2) & 3) * 0x4000u + (e & 0x3FFu) * (deep ? 64 : 32) + (uint32_t) ty * (deep ? 8 : 4);
+            if (off + 8 > 0x10000 || (!vram[off] && !vram[off + 1] && !vram[off + 2] && !vram[off + 3] &&
+                                      (!deep || (!vram[off + 4] && !vram[off + 5] && !vram[off + 6] && !vram[off + 7])))) { x += n; continue; }
+            for (int k = 0; k < n; k++) {
+                int px = e & 0x400 ? 7 - (first + k) : first + k;
+                int ci = deep ? vram[off + (uint32_t) px] : px & 1 ? vram[off + (uint32_t) px / 2] >> 4 : vram[off + (uint32_t) px / 2] & 15;
+                if (!ci) continue;
+                int wl = disp & 0xE000 ? windowLayers(x + k, y) : 0x3F;
+                if (!(wl & 1)) continue;
+                uint32_t c = color(P[(deep ? 0 : (e >> 12) * 16) + ci], 0xFF000000u);
+                if (wl & 0x20) c = (brightness(c, 0) & 0xFFFFFF) | through;
+                row[x + k] = c;
+                any = true;
+            }
+            x += n;
+        }
+    }
+    // Its sprites, the last of the OAM first: each in front of the ones after it.
+    for (int i = uiOamN - 1; i >= 0; i--) {
+        uint16_t a0 = uiOam[i][0], a1 = uiOam[i][1], a2 = uiOam[i][2];
+        if ((a0 >> 14) > 2 || ((a0 >> 10) & 3) == 2) continue;
+        int w = OBJ_DIMS[a0 >> 14][a1 >> 14][0], h = OBJ_DIMS[a0 >> 14][a1 >> 14][1], rot = (a0 >> 8) & 3;
+        int bw = rot == 3 ? 2 * w : w, bh = rot == 3 ? 2 * h : h, ox = a1 & 0x1FF, oy = a0 & 0xFF;
+        if (ox >= 256 + 128) ox -= 512;
+        if (oy + bh > 256) oy -= 256;
+        const uint16_t* m = &G->video.oam.raw[((a1 >> 9) & 31) * 16];
+        for (int yy = 0; yy < bh; yy++) {
+            int Y = oy + yy;
+            if (Y < 0 || Y >= PK_WIDE_H) continue;
+            useLine(Y);
+            if (!(io(0) & 0x1000)) continue;
+            int eva = io(0x52) & 0x1F;
+            uint32_t through = ((a0 >> 10) & 3) == 1 && eva < 16 ? (uint32_t) (eva * 255 / 16) << 24 : 0xFF000000u;
+            for (int xx = 0; xx < bw; xx++) {
+                int X = ox + xx, px = xx, py = yy;
+                if (X < 0 || X >= PK_WIDE_W) continue;
+                if (rot & 1) {
+                    px = ((int16_t) m[3] * (xx - bw / 2) + (int16_t) m[7] * (yy - bh / 2) + (w << 7)) >> 8;
+                    py = ((int16_t) m[11] * (xx - bw / 2) + (int16_t) m[15] * (yy - bh / 2) + (h << 7)) >> 8;
+                    if (px < 0 || px >= w || py < 0 || py >= h) continue;
+                } else {
+                    if (a1 & 0x1000) px = w - 1 - px;
+                    if (a1 & 0x2000) py = h - 1 - py;
+                }
+                bool deep = a0 & 0x2000;
+                uint32_t at = (uint32_t) (a2 & 0x3FF) * 32 + (uint32_t) ((py / 8) * (w / 8) + px / 8) * (deep ? 64 : 32) +
+                              (uint32_t) (deep ? (py & 7) * 8 + (px & 7) : (py & 7) * 4 + (px & 7) / 2);
+                uint8_t v = vram[0x10000 + (at & 0x7FFF)];
+                int ci = deep ? v : px & 1 ? v >> 4 : v & 15;
+                if (!ci || ((io(0) & 0xE000) && !(windowLayers(X, Y) & 0x10))) continue;
+                out[Y * PK_WIDE_W + X] = (color(P[256 + (deep ? 0 : (a2 >> 12) * 16) + ci], 0) & 0xFFFFFF) | through;
+                any = true;
+            }
+        }
+    }
+    useLive();
+    return any;
+}
+
+int pk_wide_map_size(int* w, int* h) {
+    if (!mapCamOk || mapCamSnap < 0 || !snaps[mapCamSnap].ok) return -1;
+    const struct Snap* s = &snaps[mapCamSnap];
+    *w = s->width;
+    *h = s->height;
+    int beside = 0;
+    for (int i = 0; i < s->nconn; i++) beside += s->conn[i].degree == 1;
+    return beside;
+}
 
 /** The rebuild: everything a cached view leaves out (battles, menus, text boxes, what's dissolving). `f` is what viewInner decided. */
 struct FullView {
