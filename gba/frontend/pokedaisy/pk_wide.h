@@ -159,6 +159,8 @@ int pk_field_map_type(struct mCore* core);
 
 /** Forgets what earlier frames left (a state load, a new core, a rewind). */
 void pk_wide_reset(void);
+/** (FullDex) pk_wide_reset and every pointer into the core let go: before its deinit. pk_wide_configure does it too. */
+void pk_wide_forget(void);
 /** pk_wide_reset for a jump to another moment (a state load, a rewind step), called right after it: the RAM now is what
  * the next frame draws from, so it is kept as that frame's history, and the next drawn scene shows at once instead of
  * fading in from the glow (a jump is a cut already). [frame]: the last frame, as pk_wide_skip's. */

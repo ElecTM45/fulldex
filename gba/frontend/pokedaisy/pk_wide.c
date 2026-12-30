@@ -2889,6 +2889,7 @@ int pk_wide_frame_w(void) { return gbGame ? PK_WIDE_GB_W : PK_WIDE_W; }
 int pk_wide_frame_h(void) { return gbGame ? PK_WIDE_GB_H : PK_WIDE_H; }
 
 int pk_wide_configure(uint32_t crc) {
+    pk_wide_forget();   // (FullDex: the text layer of the game before was read from its freed memory)
     pk_wide_extras(0, 0, 0, 0);
     pk_wide_berries((const int32_t[9]) { 0 });
     lastFault = 0;
@@ -3935,6 +3936,14 @@ void pk_wide_reset(void) {
     overlayDim = 0;
     edgeAccOk = false;
     mixSnap = false;
+}
+
+/** FullDex: the core goes away (its memory with it): nothing left of it to read, not even by the thread drawing ahead. */
+void pk_wide_forget(void) {
+    pk_wide_reset();
+    hookGba = NULL;
+    uiHidden = false;
+    lineIoFrames = 0;
 }
 
 void pk_wide_jump(struct mCore* core, const uint32_t* frame) {

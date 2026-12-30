@@ -1415,6 +1415,7 @@ struct App
         flyStage = 0;
         ffPlayer = GbaFfMusic::Player();
         if (followFind.joinable()) followFind.join(); // (the look for HeartGold: a second or so at most)
+        pk_wide_forget();
         core->deinit(core); // (writes the save)
         core = nullptr;
         if (embedded)
