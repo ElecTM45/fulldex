@@ -81,6 +81,7 @@ public class GameActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle state) {
         self = this;
+        if (!faultsRemembered) { faultsRemembered = true; rememberFaults(getFilesDir()); }
         startupTrace("Starting Android " + Build.VERSION.SDK_INT + " ABI " + java.util.Arrays.toString(Build.SUPPORTED_ABIS), false);
         try { startupTrace("Memory page size " + Os.sysconf(OsConstants._SC_PAGESIZE), true); }
         catch (Exception ignored) { }
@@ -337,6 +338,58 @@ public class GameActivity extends SDLActivity {
         } catch (java.io.IOException error) { return false; }
     }
 
+    // Why the app closed the last few times, as Android remembers it (11 on; a native crash's stack from 12 on), and the
+    // last fault of the app's own Java (crash-java.txt).
+    private static String exits() {
+        StringBuilder out = new StringBuilder("\n---- Cierres anteriores ----\n");
+        try {
+            File fault = new File(self.getFilesDir(), "crash-java.txt");
+            if (fault.isFile()) out.append(new String(java.nio.file.Files.readAllBytes(fault.toPath()), StandardCharsets.UTF_8)).append('\n');
+        } catch (Exception | LinkageError error) { Log.w("FullDex", "exits", error); }
+        if (Build.VERSION.SDK_INT < 30) return out.append("Android no los guarda en esta version\n").toString();
+        try {
+            String[] names = { "desconocido", "se cerro solo", "senal", "poca memoria", "error de Java", "error nativo", "no respondia", "no arranco",
+                "cambio de permisos", "uso excesivo", "lo cerro el usuario", "se detuvo el usuario", "dependencia", "otro", "congelado", "actualizacion", "cambio de estado" };
+            android.app.ActivityManager m = (android.app.ActivityManager) self.getSystemService(ACTIVITY_SERVICE);
+            java.text.SimpleDateFormat when = new java.text.SimpleDateFormat("dd/MM HH:mm:ss", java.util.Locale.US);
+            for (android.app.ApplicationExitInfo e : m.getHistoricalProcessExitReasons(null, 0, 10)) {
+                int r = e.getReason();
+                out.append(when.format(new java.util.Date(e.getTimestamp()))).append(' ').append(r >= 0 && r < names.length ? names[r] : "motivo " + r)
+                    .append(" (").append(r).append("), estado ").append(e.getStatus()).append(", importancia ").append(e.getImportance())
+                    .append(", memoria ").append(e.getRss() / 1024).append(" MB");
+                if (e.getDescription() != null) out.append(" | ").append(e.getDescription());
+                out.append('\n');
+                if (r != android.app.ApplicationExitInfo.REASON_CRASH_NATIVE && r != android.app.ApplicationExitInfo.REASON_ANR) continue;
+                try (java.io.InputStream in = e.getTraceInputStream()) {
+                    if (in == null) continue;
+                    java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
+                    byte[] part = new byte[65536];
+                    for (int n; (n = in.read(part)) > 0 && all.size() < 16 << 20; ) all.write(part, 0, n);
+                    if (r == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE) { out.append(Tombstone.read(all.toByteArray())); continue; }
+                    // (Not answering: the main thread's stack and the game's, of a text with every thread's.)
+                    boolean take = false;
+                    for (String line : all.toString("UTF-8").split("\n")) {
+                        if (line.startsWith("\"")) take = line.startsWith("\"main\"") || line.startsWith("\"SDLThread\"");
+                        if (take && (line.startsWith("\"") || line.startsWith("  at ") || line.startsWith("  native:"))) out.append("  ").append(line).append('\n');
+                    }
+                } catch (Exception error) { out.append("  sin detalle: ").append(error).append('\n'); }
+            }
+        } catch (Exception error) { out.append("no se pudo leer: ").append(error).append('\n'); }
+        return out.toString();
+    }
+
+    private static void rememberFaults(File folder) {
+        final Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+            try (java.io.PrintWriter out = new java.io.PrintWriter(new File(folder, "crash-java.txt"), "UTF-8")) {
+                out.println(new java.text.SimpleDateFormat("dd/MM HH:mm:ss", java.util.Locale.US).format(new java.util.Date()) + " Java, hilo " + thread.getName());
+                error.printStackTrace(out);
+            } catch (Exception ignored) { }
+            if (before != null) before.uncaughtException(thread, error);
+        });
+    }
+    private static boolean faultsRemembered;
+
     // The performance log (gba/frontend/perf_log.h), into Downloads: a new file of the app's own there needs no
     // permission from Android 10 on. Before that, the app's folder on the shared storage. Where it went, "" if nowhere.
     public static String saveLog(byte[] text) {
@@ -350,6 +403,10 @@ public class GameActivity extends SDLActivity {
             System.arraycopy(tail, 0, all, text.length, tail.length);
             text = all;
         } catch (Exception error) { Log.w("FullDex", "saveLog screen", error); }
+        byte[] exits = exits().getBytes(StandardCharsets.UTF_8);
+        byte[] with = java.util.Arrays.copyOf(text, text.length + exits.length);
+        System.arraycopy(exits, 0, with, text.length, exits.length);
+        text = with;
         String name = "fulldex-log-" + new java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US).format(new java.util.Date()) + ".txt";
         try {
             if (Build.VERSION.SDK_INT >= 29) {

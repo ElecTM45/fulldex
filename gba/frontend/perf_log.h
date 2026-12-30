@@ -1,6 +1,6 @@
 // A record of how fast the game ran, for finding out why the pictures dropped on a phone nobody here has: a line a second
 // (pictures, speed, map, zoom, and where the time went), one for each long wait, and the app's own notes. Kept in memory,
-// the last half hour or so, and written out only when the player asks (SETTINGS, SAVE LOG).
+// the last half hour or so, for when the player asks (SETTINGS, SAVE LOG), and on disk as it comes (crash_log.h).
 #pragma once
 #include <algorithm>
 #include <chrono>
@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <deque>
 #include <string>
+
+#include "crash_log.h"
 
 namespace gbaw
 {
@@ -23,6 +25,7 @@ struct PerfLog
     int count[PARTS] = {}, pictures = 0, frames = 0, cut = 0, slow = 0, seen = 0, jerks = 0;
     double step[3] = {};   // Draw's own parts, the last picture's: clearing (where a wait for the screen's buffer shows), the game, the buttons and text
     bool first = true;
+    int minute = 0;
 
     static double Ms(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 
@@ -35,6 +38,7 @@ struct PerfLog
         vsnprintf(t + n, sizeof t - (size_t)n, fmt, ap);
         va_end(ap);
         lines.push_back(t);
+        CrashLog::Line(t);
         if (lines.size() > 2400) lines.pop_front();
     }
 
@@ -79,6 +83,8 @@ struct PerfLog
              Mean(REST), top[REST], Mean(DRAW), top[DRAW], Mean(PRESENT), top[PRESENT], gap, where.c_str());
         Clear();
         since = t;
+        if (++minute % 60 == 0)
+            if (const long mb = CrashLog::Memory()) Line("memoria %ld MB", mb);
     }
 
     std::string Text(const std::string& head) const

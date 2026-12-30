@@ -1025,6 +1025,7 @@ struct App
     void UseFolders(const std::string& romsDir, const std::string& savesDir, const std::string& dataDir)
     {
         data = dataDir;
+        CrashLog::Open(data);
         roms = romsDir;
         saves = savesDir;
         states = data + "/states";
@@ -1927,7 +1928,9 @@ struct App
         std::string head = t;
         for (const char* k : { "zoom_level", "zoom", "text_close", "scaling", "hd_filter", "lcd", "colour", "day_night", "follower", "ff_speed", "fullscreen", "widescreen" })
             head += std::string(k) + "=" + set.Get(k) + " ";
-        const std::string text = Perf().Text(head + "\n");
+        std::string text = Perf().Text(head + "\n");
+        const std::string before = CrashLog::Before(data);
+        if (!before.empty()) text += "\n---- La vez anterior (el final) ----\n" + before;
 #if defined(__ANDROID__)
         const std::string at = Android::SaveLog(text);
         Toast(at.empty() ? "THE LOG COULDN'T BE SAVED" : UiLang::F("LOG SAVED: {0}", { at }), 5000);

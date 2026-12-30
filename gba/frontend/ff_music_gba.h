@@ -249,6 +249,7 @@ public:
         std::lock_guard<std::mutex> l(m);
         queue.clear();
         clips.clear();
+        lately.clear();
         failed.clear();
         asked.clear();
     }
@@ -271,7 +272,9 @@ public:
     {
         std::lock_guard<std::mutex> l(m);
         auto it = clips.find(key);
-        return it == clips.end() ? nullptr : it->second;
+        if (it == clips.end()) return nullptr;
+        Touch(key);
+        return it->second;
     }
     // Whether this song's clip is or will be there (fast forward then waits silent rather than rushing the music).
     bool WillHave(uint32_t key)
@@ -292,6 +295,28 @@ private:
     std::deque<uint32_t> queue;
     std::map<uint32_t, std::shared_ptr<const Clip>> clips;
     std::set<uint32_t> failed, asked;
+    std::deque<uint32_t> lately; // the clips' songs, the last one wanted first
+
+    // (With the lock held.) A clip is 10 to 20 MB, and each song heard used to stay in memory for good: after a few
+    // towns, hundreds of them, and a phone closes an app for that. The last three stay; the rest are on disk.
+    void Touch(uint32_t key)
+    {
+        if (!lately.empty() && lately.front() == key) return;
+        for (auto it = lately.begin(); it != lately.end(); ++it)
+            if (*it == key) { lately.erase(it); break; }
+        lately.push_front(key);
+    }
+    void Keep(uint32_t key, std::shared_ptr<const Clip> clip)
+    {
+        clips[key] = std::move(clip);
+        Touch(key);
+        while (lately.size() > 3)
+        {
+            clips.erase(lately.back());
+            asked.erase(lately.back()); // (asked for again, it's read back)
+            lately.pop_back();
+        }
+    }
 
     // A line in the folder's log.txt (what was recorded, what wasn't and why).
     void Log(const char* fmt, unsigned a = 0, unsigned b = 0, unsigned c = 0)
@@ -328,7 +353,7 @@ private:
         std::error_code ec;
         std::filesystem::last_write_time(FileOf(key), std::filesystem::file_time_type::clock::now(), ec); // (played now)
         std::lock_guard<std::mutex> l(m);
-        clips[key] = c;
+        Keep(key, c);
         return true;
     }
     // The clips of every game together are kept under about 400 MB: the ones played longest ago go first.
@@ -495,7 +520,7 @@ private:
             else continue;
             SaveFile(key, *clip);
             std::lock_guard<std::mutex> l(m);
-            clips[key] = clip;
+            Keep(key, clip);
             return 1;
         }
         return 0;
