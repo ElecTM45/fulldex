@@ -341,6 +341,16 @@ static const struct Seen* seenFind(int group, int num, int localId) {
 /** Each live object's tile and facing, in its map's coordinates (the current map, or one beside it whose VMap position
  * is known); entries for maps no longer around are dropped. */
 static void rememberObjects(const struct Snap* s) {
+    // FullDex: not halfway across a border. Loading the next map takes the game more than a frame, and one that ends
+    // meanwhile has the new map and the player's new place in it (SaveBlock1), but every object still where the old map
+    // had it: whoever was then removed was remembered a whole map away, and never drawn again.
+    for (int k = 0; k < 16; k++) {
+        const uint8_t* oe = s->objects + 0x24 * k;
+        if (!(oe[0] & 1) || !(oe[2] & 1)) continue;   // the player: at most a step from where SaveBlock1 has them
+        int dx = (int16_t) (oe[0x10] | oe[0x11] << 8) - MAP_OFFSET - s->posX, dy = (int16_t) (oe[0x12] | oe[0x13] << 8) - MAP_OFFSET - s->posY;
+        if (dx < -2 || dx > 2 || dy < -2 || dy > 2) return;
+        break;
+    }
     for (int i = 0; i < MAX_SEEN; i++) {
         struct Seen* e = &seenObjects[i];
         if (!e->used || (e->group == s->group && e->num == s->num)) continue;

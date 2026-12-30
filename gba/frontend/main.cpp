@@ -7108,8 +7108,10 @@ struct App
                 if (run && lockToVsync) vsyncCount = 0;
                 if (realTime && !lockToVsync)
                 {
+                    // (Near the screen's own 60 a second each picture gets one frame until it's nearly a whole one ahead
+                    // or behind: rounded down, a picture in seven had none or two for as long as the two rates met.)
                     due += dt * Fps;
-                    run = (int)due;
+                    run = due >= 1.9 ? (int)(due + 0.1) : due >= 0.25 ? 1 : 0;
                     due -= run;
                     if (run > 4)
                     {
@@ -7185,7 +7187,14 @@ struct App
                 lockToVsync = false;
                 if (!wasUnpaced) Note("vsync returned immediately; pacing pictures at 60 a second");
             }
-            if (canLock && !presentClock.unpaced && ++vsyncCheckFrames == 120)
+            // (The menu and a stall say nothing of the screen's rate: measured from scratch after them, as it was till then.
+            // Coming back from the menu used to be paced by the clock for some seconds.)
+            if (paused || dt > 0.25)
+            {
+                vsyncCheckStart = SDL_GetPerformanceCounter();
+                vsyncCheckFrames = 0;
+            }
+            else if (canLock && !presentClock.unpaced && ++vsyncCheckFrames == 120)
             {
                 const double secs = (double)(SDL_GetPerformanceCounter() - vsyncCheckStart) / SDL_GetPerformanceFrequency();
                 const double rate = 120 / std::max(secs, 0.001);

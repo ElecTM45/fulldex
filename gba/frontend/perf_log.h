@@ -136,7 +136,7 @@ struct FastPace
             late = 0;
             mean = 0;
             // (Only a try for more that didn't work makes the next one wait longer: a map's loading doesn't.)
-            hold = sinceUp < 120 ? std::min(hold * 3, 600) : 20;
+            hold = sinceUp < 120 ? std::min(hold * 3, 480) : 20;
             return;
         }
         if (late > 0) late--;
@@ -144,7 +144,7 @@ struct FastPace
         good++;
         // (Room for one more at the clock the phone would go up to, as the cheapest frames of late say; or it's been a while.)
         const double full = hidden > 0 ? std::min(1.0, best / hidden) : 1;
-        if (level < speed && good >= hold && (good >= 600 || (mean + hidden) * full < Tick * 0.97)) { level++; good = 0; grace = 20; sinceUp = 0; }
+        if (level < speed && good >= hold && (good >= 240 || (mean + hidden) * full < Tick * 0.97)) { level++; good = 0; grace = 20; sinceUp = 0; }
     }
 
     void Hidden(double ms)

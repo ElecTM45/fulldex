@@ -341,6 +341,15 @@ public class GameActivity extends SDLActivity {
     // permission from Android 10 on. Before that, the app's folder on the shared storage. Where it went, "" if nowhere.
     public static String saveLog(byte[] text) {
         if (self == null) return "";
+        // (The screen's exact rate, which SDL rounds: a stutter every couple of seconds is two clocks a hair apart.)
+        try {
+            android.view.Display d = self.getWindowManager().getDefaultDisplay();
+            StringBuilder more = new StringBuilder("pantalla exacta " + d.getRefreshRate() + " Hz, Android " + Build.VERSION.SDK_INT + ", modos");
+            for (android.view.Display.Mode m : d.getSupportedModes()) more.append(' ').append(m.getRefreshRate());
+            byte[] tail = more.append('\n').toString().getBytes("UTF-8"), all = java.util.Arrays.copyOf(text, text.length + tail.length);
+            System.arraycopy(tail, 0, all, text.length, tail.length);
+            text = all;
+        } catch (Exception error) { Log.w("FullDex", "saveLog screen", error); }
         String name = "fulldex-log-" + new java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US).format(new java.util.Date()) + ".txt";
         try {
             if (Build.VERSION.SDK_INT >= 29) {
