@@ -262,6 +262,7 @@ struct Snap {
     int coordX, coordY;
     struct Ghost ghosts[MAX_GHOSTS];   // the map's objects the game hasn't spawned (far off), front first
     int nghosts;
+    unsigned fresh;                    // (FullDex) the object events just spawned, a bit each (noteFresh)
 };
 
 static struct Snap snaps[2];
@@ -327,6 +328,7 @@ struct Seen {
     int group, num, localId;
     int x, y, dir;
     bool used;
+    bool moved;   // (FullDex) never seen live: where a script put its template (rememberMoved)
 };
 #define MAX_SEEN 64
 static struct Seen seenObjects[MAX_SEEN];
@@ -340,7 +342,7 @@ static const struct Seen* seenFind(int group, int num, int localId) {
 
 /** Each live object's tile and facing, in its map's coordinates (the current map, or one beside it whose VMap position
  * is known); entries for maps no longer around are dropped. */
-static void rememberObjects(const struct Snap* s) {
+static bool rememberObjects(const struct Snap* s) {
     // FullDex: not halfway across a border. Loading the next map takes the game more than a frame, and one that ends
     // meanwhile has the new map and the player's new place in it (SaveBlock1), but every object still where the old map
     // had it: whoever was then removed was remembered a whole map away, and never drawn again.
@@ -348,7 +350,7 @@ static void rememberObjects(const struct Snap* s) {
         const uint8_t* oe = s->objects + 0x24 * k;
         if (!(oe[0] & 1) || !(oe[2] & 1)) continue;   // the player: at most a step from where SaveBlock1 has them
         int dx = (int16_t) (oe[0x10] | oe[0x11] << 8) - MAP_OFFSET - s->posX, dy = (int16_t) (oe[0x12] | oe[0x13] << 8) - MAP_OFFSET - s->posY;
-        if (dx < -2 || dx > 2 || dy < -2 || dy > 2) return;
+        if (dx < -2 || dx > 2 || dy < -2 || dy > 2) return false;
         break;
     }
     for (int i = 0; i < MAX_SEEN; i++) {
@@ -384,6 +386,39 @@ static void rememberObjects(const struct Snap* s) {
         e->y = (int16_t) (oe[0x12] | oe[0x13] << 8) - oy;
         e->dir = oe[0x18] & 0xF;                         // facingDirection
         e->used = true;
+        e->moved = false;
+    }
+    return true;
+}
+
+/** The way a template faces when it's spawned: 1 S 2 N 3 W 4 E. */
+static int templateFacing(uint32_t t) {
+    return C[PK_WIDE_OBJ_FACING] ? (int) r8((uint32_t) C[PK_WIDE_OBJ_FACING] + r8(t + 9)) : 1;
+}
+
+/** FullDex: the current map's objects a script moved for good (setobjectxyperm: Petalburg's boy, off to the west entrance),
+ * for once that map is only beside the current one and its ROM templates are all there is: he stood at his old place
+ * until the border was crossed. `base` SaveBlock1's templates, `rom` the map's own. */
+static void rememberMoved(const struct Snap* s, uint32_t base, uint32_t rom, int count) {
+    for (int i = 0; i < count; i++) {
+        uint32_t t = base + 0x18 * (uint32_t) i, o = rom + 0x18 * (uint32_t) i;
+        if (r32(t) != r32(o) || r8(t + (uint32_t) C[PK_WIDE_TEMPLATE_KIND]) != 0) continue;   // not the same object (or a clone)
+        struct Seen* e = (struct Seen*) seenFind(s->group, s->num, (int) r8(t));
+        if (e && !e->moved) continue;
+        if (r32(t + 4) == r32(o + 4)) {
+            if (e) e->used = false;
+            continue;
+        }
+        for (int k = 0; k < MAX_SEEN && !e; k++)
+            if (!seenObjects[k].used) e = &seenObjects[k];
+        if (!e) return;
+        e->group = s->group;
+        e->num = s->num;
+        e->localId = (int) r8(t);
+        e->x = s16(t + 4);
+        e->y = s16(t + 6);
+        e->dir = templateFacing(t);
+        e->used = e->moved = true;
     }
 }
 
@@ -413,7 +448,7 @@ static void addGhost(struct Snap* s, uint32_t sb1, uint32_t t, int ox, int oy, i
     if (!info || w <= 0 || h <= 0 || w > 64 || h > 64 || (w & 7) || (h & 7)) return;
     bool inanimate = r8(info + 0xC) & 0x40;
     uint32_t images = r32(info + 0x1C);
-    int dir = seen ? seen->dir : C[PK_WIDE_OBJ_FACING] ? (int) r8((uint32_t) C[PK_WIDE_OBJ_FACING] + r8(t + 9)) : 1;   // 1 S 2 N 3 W 4 E
+    int dir = seen ? seen->dir : templateFacing(t);
     if (dir < 1 || dir > 4) dir = 1;
     int frame = inanimate ? 0 : dir == 2 ? 1 : dir == 3 || dir == 4 ? 2 : 0;   // the walking sheet's standing frames
     if (plant) {
@@ -421,9 +456,14 @@ static void addGhost(struct Snap* s, uint32_t sb1, uint32_t t, int ox, int oy, i
         frame = (int) r16(r32(r32(info + 0x18) + 4 * (uint32_t) stage));   // the first frame of the stage's animation
     }
     uint32_t bytes = (uint32_t) (w * h / 2);
-    uint32_t img = r32(images + 8 * (uint32_t) frame);
     bool hflip = frame == 2 && dir == 4;
-    if (r16(images + 8 * (uint32_t) frame + 4) != bytes || !mem(img, bytes)) {
+    // FullDex: expansion's overworld_ascending_frames - one entry for the whole sheet, marked (relativeFrames, the bit after
+    // the size), its frames one after another. The next entry is another character's: a gentleman turned sideways was
+    // drawn as the lass in his colours.
+    bool sheet = r16(images + 6) & 1;
+    uint32_t entry = images + (sheet ? 0 : 8 * (uint32_t) frame);
+    uint32_t img = r32(entry) + (sheet ? bytes * (uint32_t) frame : 0);
+    if (r16(entry + 4) != bytes || !mem(img, bytes)) {
         img = r32(images);   // a sheet without that frame: its first
         hflip = false;
         if (r16(images + 4) != bytes || !mem(img, bytes)) return;
@@ -445,6 +485,37 @@ static void addGhost(struct Snap* s, uint32_t sb1, uint32_t t, int ox, int oy, i
     g->shrunk = extras.gfx && gfx == extras.gfx;
 }
 
+/** FullDex: the object events spawned a moment ago. The game copies a new sprite's tiles to VRAM a frame or two after it's
+ * in use, which out of its own view nobody saw; zoomed out, an NPC coming back flashed as bits of whoever had those tiles.
+ * So for that long it's still drawn from its template (a ghost), and its sprite past the frame isn't. */
+#define FRESH_FRAMES 3
+static uint16_t palWho[16];   // each OBJ palette slot's tag, and for how many frames: its colours come as late as the tiles
+static int palAge[16];
+static bool palReady(int slot, uint32_t tag) { return palWho[slot] == tag && palAge[slot] >= FRESH_FRAMES; }
+static void noteFresh(struct Snap* s) {
+    const uint8_t* tags = C[PK_WIDE_SPRITE_PAL_TAGS] ? mem((uint32_t) C[PK_WIDE_SPRITE_PAL_TAGS], 32) : NULL;
+    for (int k = 0; tags && k < 16; k++) {
+        uint16_t now = (uint16_t) le16(tags + 2 * k);
+        if (now != palWho[k]) {
+            palWho[k] = now;
+            palAge[k] = 0;
+        } else if (palAge[k] < FRESH_FRAMES) palAge[k]++;
+    }
+    static uint32_t who[16];
+    static int age[16];
+    s->fresh = 0;
+    for (int k = 0; k < 16; k++) {
+        const uint8_t* oe = s->objects + 0x24 * k;
+        uint32_t now = (oe[0] & 1) && oe[8] != 0xFF ? 1u << 24 | (uint32_t) oe[8] << 16 | (uint32_t) oe[9] << 8 | oe[10] : 0;
+        if (now != who[k]) {
+            // Only one whose ghost stood there: an object with none (a script's own) shows as it did.
+            age[k] = now && !who[k] ? 0 : FRESH_FRAMES;
+            who[k] = now;
+        } else if (age[k] < FRESH_FRAMES) age[k]++;
+        if (now && age[k] < FRESH_FRAMES) s->fresh |= 1u << k;
+    }
+}
+
 /** The objects the game hasn't spawned: the current map's templates (SaveBlock1 keeps them, positions as the game
  * last saved them) that aren't spawned, then each connected map's from its header (the game never spawns those; the
  * ones it shows across the border are the current map's clones of them, spawned like any other). */
@@ -456,7 +527,7 @@ static void takeGhosts(struct Snap* s, uint32_t sb1, uint32_t hdr) {
     if (count > 64) count = 64;
     int mapGroup = s->group, mapNum = s->num;
     uint32_t base = sb1 + (uint32_t) C[PK_WIDE_SB1_TEMPLATES];
-    rememberObjects(s);
+    if (rememberObjects(s)) rememberMoved(s, base, r32(events + 4), count);
     for (int i = 0; i < count; i++) {
         uint32_t t = base + 0x18 * (uint32_t) i;
         int localId = (int) r8(t);
@@ -464,7 +535,7 @@ static void takeGhosts(struct Snap* s, uint32_t sb1, uint32_t hdr) {
         bool live = false;
         for (int k = 0; k < 16 && !live; k++) {
             const uint8_t* oe = s->objects + 0x24 * k;
-            live = (oe[0] & 1) && oe[8] == localId && oe[9] == mapNum && oe[10] == mapGroup;
+            live = (oe[0] & 1) && oe[8] == localId && oe[9] == mapNum && oe[10] == mapGroup && !(s->fresh >> k & 1);
         }
         if (!live) addGhost(s, sb1, t, MAP_OFFSET, MAP_OFFSET, s->width, s->height, seenFind(mapGroup, mapNum, localId));
     }
@@ -485,7 +556,7 @@ static void takeGhosts(struct Snap* s, uint32_t sb1, uint32_t hdr) {
             // Still live from when that map was the current one (you just crossed over): the game draws it.
             for (int m = 0; m < 16 && !cloned; m++) {
                 const uint8_t* oe = s->objects + 0x24 * m;
-                cloned = (oe[0] & 1) && oe[8] == localId && oe[9] == k->num && oe[10] == k->group;
+                cloned = (oe[0] & 1) && oe[8] == localId && oe[9] == k->num && oe[10] == k->group && !(s->fresh >> m & 1);
             }
             if (!cloned) addGhost(s, sb1, t, k->ox, k->oy, k->w, k->h, seenFind(k->group, k->num, localId));
         }
@@ -613,6 +684,7 @@ static void take(struct Snap* s) {
     s->coordY = s16((uint32_t) C[PK_WIDE_COORD_OFFSET_Y]);
     bool ok = !badRead;
     pk_wide_take_fail = badRead ? 99 : 0;
+    noteFresh(s);
     takeGhosts(s, sb1, hdr);
     s->ok = ok;   // the ghosts are extras: a bad read among them doesn't sink the map
 }
@@ -1656,12 +1728,14 @@ static bool uiHidden;   // the frame just drawn has no text layer in it (uiBegin
 static int buildPieces(const struct Snap* s, struct Piece* out) {
     int nspr = C[PK_WIDE_MAX_SPRITES];
     bool offscreen[SPRITES_CAP] = { false };   // sprites the game hid only for being off screen
+    bool fresh[SPRITES_CAP] = { false };       // just spawned (noteFresh)
     int small = -1;                            // the sprite shown smaller (pk_wide_extras)
     for (int i = 0; i < 16; i++) {
         const uint8_t* oe = s->objects + 0x24 * i;
         uint32_t flags = (uint32_t) oe[0] | (uint32_t) oe[1] << 8;
         int id = C[PK_WIDE_SPRITE_ID_OFF] >= 0 && C[PK_WIDE_SPRITE_ID_OFF] < 0x24 ? oe[C[PK_WIDE_SPRITE_ID_OFF]] : 0xFF;
         if ((flags & 1) && (flags & (1 << 14)) && !(flags & (1 << 13)) && id < nspr) offscreen[id] = true;
+        if ((s->fresh >> i & 1) && id < nspr) fresh[id] = true;
         if (extras.gfx && (flags & 1) && (int) le16(oe + 4) == extras.gfx && id < nspr) small = id;   // expansion's u16 graphicsId
     }
     int n = 0;
@@ -1673,7 +1747,7 @@ static int buildPieces(const struct Snap* s, struct Piece* out) {
         if (!(fl & 1) || ((fl & 4) && !offscreen[id])) continue;   // !inUse, or invisible for its own reasons
         uint32_t a0 = le16(sp), a1 = le16(sp + 2), a2 = le16(sp + 4);
         int rot = (a0 >> 8) & 3;                                    // 2: hidden
-        if (rot == 2) continue;
+        if (rot == 2 || (fresh[id] && offscreen[id])) continue;
         int cvx = (signed char) sp[0x28], cvy = (signed char) sp[0x29];
         int x = (int16_t) le16(sp + 0x20) + (int16_t) le16(sp + 0x24) + cvx;
         int y = (int16_t) le16(sp + 0x22) + (int16_t) le16(sp + 0x26) + cvy;
@@ -1856,7 +1930,7 @@ static void measureTint(const struct Snap* snap) {
     const uint8_t* tags = C[PK_WIDE_SPRITE_PAL_TAGS] ? mem((uint32_t) C[PK_WIDE_SPRITE_PAL_TAGS], 32) : NULL;
     int32_t rom[3] = { 0 }, ram[3] = { 0 };
     for (int slot = 0; tags && slot < 16; slot++) {
-        uint32_t tag = le16(tags + 2 * slot), data = tag == 0xFFFF ? 0 : romPalette(tag);
+        uint32_t tag = le16(tags + 2 * slot), data = tag == 0xFFFF || !palReady(slot, tag) ? 0 : romPalette(tag);
         const uint8_t* p = data ? mem(data, 32) : NULL;
         for (int i = 1; p && i < 16; i++) {
             uint16_t a = (uint16_t) le16(p + 2 * i), b = G->video.palette[256 + slot * 16 + i];
@@ -1890,7 +1964,7 @@ static void measureTint(const struct Snap* snap) {
 static bool ghostPalette(uint32_t tag, uint32_t alpha, uint32_t pal[16]) {
     const uint8_t* tags = C[PK_WIDE_SPRITE_PAL_TAGS] ? mem((uint32_t) C[PK_WIDE_SPRITE_PAL_TAGS], 32) : NULL;
     for (int slot = 0; tags && slot < 16; slot++) {
-        if (le16(tags + 2 * slot) != tag) continue;
+        if (le16(tags + 2 * slot) != tag || !palReady(slot, tag)) continue;
         for (int i = 0; i < 16; i++) pal[i] = color(G->video.palette[256 + slot * 16 + i], alpha);
         return true;
     }
