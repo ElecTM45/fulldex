@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct mCore;
@@ -110,6 +111,14 @@ int pk_wide_knows(uint32_t crc);
  * [crc] by [a] (PK_WIDE_ADDRS values: the retail row [baseCrc] with the hack's own ROM tables), in [baseCrc]'s family.
  * One such ROM at a time (a new one replaces it); refused (0) for a ROM the tables already have or an unknown base. */
 int pk_wide_add_derived(uint32_t crc, uint32_t baseCrc, const int32_t* a, int n);
+
+/** (FullDex) What a pokeemerald-expansion build says of itself besides its addresses, after [pk_wide_configure] (which
+ * forgets it): the object graphics id its host shows at num/den of its size, its feet in place (0 = none), and its
+ * gTimeBlend, by which the connected maps' own tilesets get the time of day's light (0 = none). */
+void pk_wide_extras(int gfx, int num, int den, uint32_t timeBlend);
+
+/** (FullDex) Decompresses a tileset's tiles that aren't LZ77 (expansion's "smol"): the bytes written, 0 if it can't. */
+void pk_wide_tiles_decoder(uint32_t (*decode)(const uint8_t* src, size_t avail, uint8_t* dst, uint32_t cap));
 
 /** SCENE SPEEDS / AUTO-RUN / RUN INDOORS: load this game's addresses for [pk_field_state] (0 = none: it says nothing). */
 int pk_field_configure(uint32_t crc);

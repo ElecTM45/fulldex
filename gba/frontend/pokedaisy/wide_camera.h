@@ -2,7 +2,8 @@
 // pk_wide.c draws any window around the GBA's own 240 x 160 frame from the game's memory; this picks it.
 //
 // - Zoom steps (level): 1x is the game as large as the screen shows all of it (its full height on a wide screen);
-//   fine choices from 1.1x to 1.4x use fractional scaling; larger steps use whole screen pixels per GBA pixel.
+//   fine choices from 1.1x to 1.4x, 1.5x and 2x use fractional scaling; the other larger steps use whole screen
+//   pixels per GBA pixel.
 //   Every added step stays inside pk_wide.h's largest window.
 // - Close up when it matters: the game wanting it (pk_wide_scene: a battle starting, a menu screen, a text box) pulls
 //   in to 1x and the player, one eased motion per event; the chosen step comes back as gently once that has been over
@@ -49,6 +50,15 @@ public:
         return i >= 0 && i < (int)l.size() ? l[0] / l[i] : 1.0f;
     }
 
+    // The step that shows `factor` times as much of the map, or the farthest one before it on this screen.
+    int LevelFor(float factor) const
+    {
+        const auto l = Levels();
+        int i = 0;
+        while (i + 1 < (int)l.size() && l[0] / l[i + 1] <= factor + 0.001f) i++;
+        return i;
+    }
+
     // The next step out, back to 1x after the last; returns the new step.
     int Cycle()
     {
@@ -69,6 +79,8 @@ public:
 
     // Whether the window is the plain 1x one on the player (nothing to draw past the game's own picture).
     bool Plain() const { return scale > 0 && Levels().size() && std::fabs(scale - Levels()[0]) < 0.002f && lookX == 0 && lookY == 0; }
+
+    bool Close() const { return closeOverSince == 0; } // pulled in to 1x by what the game shows
 
     // Before a frame: the window to draw given what the last frame was (pk_wide_scene); now in nanoseconds.
     Window Frame(int scene, int64_t now)
@@ -130,7 +142,7 @@ public:
     }
 
     // Screen pixels per game pixel for each step on a w x h screen: 1x (the whole frame as large as it fits), then
-    // fine choices to 1.4x, then the larger whole-pixel choices that fit the largest window.
+    // fine choices to 1.4x, then the larger whole-pixel choices, 1.5x and 2x that fit the largest window.
     static std::vector<float> LevelsFor(int w, int h)
     {
         if (w <= 0 || h <= 0) return { 1.0f };
@@ -154,6 +166,15 @@ public:
                 if (fit / k > fineLimit + 0.0001f) out.push_back((float)k);
             }
         }
+        // 1.5x and 2x exactly, instead of a whole-pixel step that is all but the same.
+        for (float factor : { 1.5f, 2.0f })
+        {
+            const float s = fit / factor;
+            if (w / s >= MaxW - 1 || h / s >= MaxH - 1) continue;
+            out.erase(std::remove_if(out.begin() + 1, out.end(), [&](float o) { return fit / o > fineLimit + 0.0001f && std::fabs(o / s - 1) < 0.03f; }), out.end());
+            out.push_back(s);
+        }
+        std::sort(out.begin(), out.end(), [](float a, float b) { return a > b; });
         return out;
     }
 

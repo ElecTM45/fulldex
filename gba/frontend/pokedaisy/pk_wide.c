@@ -137,6 +137,33 @@ static const struct PkWideRom* lookupField(uint32_t crc) {
 }
 
 static int32_t C[PK_WIDE_CONFIG_SIZE];
+
+// (FullDex: pk_wide_extras and pk_wide_tiles_decoder.)
+static struct { int gfx, num, den; uint32_t timeBlend; } extras;
+static uint32_t (*tilesDecoder)(const uint8_t* src, size_t avail, uint8_t* dst, uint32_t cap);
+
+void pk_wide_extras(int gfx, int num, int den, uint32_t timeBlend) {
+    bool ok = gfx > 0 && num > 0 && num <= den && den <= 16;
+    extras.gfx = ok ? gfx : 0;
+    extras.num = ok ? num : 1;
+    extras.den = ok ? den : 1;
+    extras.timeBlend = timeBlend;
+}
+
+void pk_wide_tiles_decoder(uint32_t (*decode)(const uint8_t* src, size_t avail, uint8_t* dst, uint32_t cap)) {
+    tilesDecoder = decode;
+}
+
+/** The pixel of a w x h box's own picture shown at (x, y) of the box, drawn at num/den of its size with the middle of
+ * its bottom in place; false where nothing of it is. */
+static bool shrunk(int w, int h, int* x, int* y) {
+    int n = 2 * extras.num, d = extras.den;
+    int fx = (2 * *x + 1 - w) * d + w * extras.num, fy = (2 * *y + 1 - 2 * h) * d + 2 * h * extras.num;   // over n
+    if (fx < 0 || fy < 0 || fx >= w * n || fy >= h * n) return false;
+    *x = fx / n;
+    *y = fy / n;
+    return true;
+}
 static bool mapPreviews;   // the game has FireRed's map preview (map_preview_screen.c): the FireRed engine only
 static bool configured;
 static bool gbGame;      // a Game Boy game: every call goes to pk_wide_gb.c
@@ -203,6 +230,7 @@ struct Ghost {
     bool hflip;
     int prio;            // OAM priority, from its elevation
     uint32_t palTag;
+    bool shrunk;         // shown smaller (pk_wide_extras)
 };
 #define MAX_GHOSTS 256
 
@@ -383,6 +411,7 @@ static void addGhost(struct Snap* s, uint32_t sb1, uint32_t t, int ox, int oy, i
     g->hflip = hflip;
     g->prio = C[PK_WIDE_ELEVATION_PRIO] ? (int) (r8((uint32_t) C[PK_WIDE_ELEVATION_PRIO] + (r8(t + 8) & 15)) & 3) : 2;
     g->palTag = r16(info + 2);
+    g->shrunk = extras.gfx && gfx == extras.gfx;
 }
 
 /** The objects the game hasn't spawned: the current map's templates (SaveBlock1 keeps them, positions as the game
@@ -633,6 +662,7 @@ struct Foreign {
     bool ownPrimary;                 // its primary differs from the current map's too
     uint8_t tiles[1024 * 32];        // 4bpp tiles by tile number (its own ones only)
     uint16_t pal[16 * 16];
+    uint16_t romPal[16 * 16];        // as the ROM has them; pal: under the light of the moment (lightForeign)
     uint32_t used;                   // last frame used (the least recent is replaced)
 };
 #define FOREIGN_SLOTS 4
@@ -677,11 +707,78 @@ static void loadTiles(uint32_t ts, uint8_t* tiles, int first) {
     static uint8_t buf[LZ77_MAX];
     uint32_t room = (uint32_t) (1024 - first) * 32;
     uint32_t src = r32(ts + 4);
-    if (r8(ts)) {
+    if (r8(ts) & 1) {   // (expansion keeps swapPalettes in the other bits)
         uint32_t n = lz77(src, buf, LZ77_MAX);
+        const uint8_t* from = n || src >> 25 != 4 ? NULL : mem(src, 8);
+        if (from && tilesDecoder) n = tilesDecoder(from, G->memory.romSize - (src - 0x08000000), buf, LZ77_MAX);
         memcpy(tiles + first * 32, buf, n < room ? n : room);
     } else {
         for (uint32_t k = 0; k < room; k++) tiles[first * 32 + k] = (uint8_t) r8(src + k);
+    }
+}
+
+static inline int clampi(int v, int lo, int hi);
+
+/** pokeemerald-expansion's TimeMixPalettes for one colour: the time of day's tint, or a lit window's own light. */
+static void timeMix(uint32_t colour, uint32_t first, const uint32_t blend[2], int weight, int out[3]) {
+    int mixed[2][3];
+    for (int b = 0; b < 2; b++) {
+        int coeff = (int) (blend[b] >> 25 & 31);
+        bool isTint = blend[b] >> 24 & 1;
+        coeff = isTint ? (coeff * 3 > 31 ? 31 : coeff * 3) : coeff * 2;
+        for (int c = 0; c < 3; c++) {
+            static const int LIGHT[3] = { 31, 28, 15 };   // DEFAULT_LIGHT_COLOR
+            int v = (int) (colour >> (5 * c) & 31);
+            if (colour >> 15) {
+                int to = first >> 15 ? (int) (first >> (5 * c) & 31) : LIGHT[c];
+                mixed[b][c] = v + (((to - v) * coeff) >> 5);
+            } else if (isTint) {
+                mixed[b][c] = clampi(((int) (blend[b] >> (8 * c) & 0xFF) * v) >> 8, 0, 31);
+            } else {
+                mixed[b][c] = v + ((((int) (blend[b] >> (5 * c) & 31) - v) * coeff) >> 5);
+            }
+        }
+    }
+    for (int c = 0; c < 3; c++) out[c] = clampi(mixed[1][c] + (((mixed[0][c] - mixed[1][c]) * weight) >> 8), 0, 31);
+}
+
+/** The connected maps' own palettes under this moment's light: the time of day's as the game mixes it, then whatever
+ * else it does to the current map's (a fade, the weather), read off its loaded palettes. */
+static void lightForeign(const struct Snap* s) {
+    if (!extras.timeBlend) return;
+    const uint32_t blend[2] = { r32(extras.timeBlend), r32(extras.timeBlend + 4) };
+    int weight = (int) r16(extras.timeBlend + 8);
+    int sum[3][32] = { { 0 } }, count[3][32] = { { 0 } }, to[3][32], v[3];
+    for (int p = 0; p < 13; p++) {
+        uint32_t ts = p < C[PK_WIDE_PRIMARY_PALS] ? s->primary : s->secondary;
+        const uint8_t* q = ts ? mem(r32(ts + 8) + 32 * (uint32_t) p, 32) : NULL;
+        for (int i = 1; q && i < 16; i++) {
+            timeMix(le16(q + 2 * i), le16(q), blend, weight, v);
+            for (int c = 0; c < 3; c++) {
+                sum[c][v[c]] += G->video.palette[p * 16 + i] >> (5 * c) & 31;
+                count[c][v[c]]++;
+            }
+        }
+    }
+    for (int c = 0; c < 3; c++) {
+        int last = -1;
+        for (int k = 0; k < 32; k++) {
+            if (!count[c][k]) continue;
+            to[c][k] = (sum[c][k] + count[c][k] / 2) / count[c][k];
+            for (int j = last + 1; j < k; j++)   // the ones between, in a line
+                to[c][j] = last < 0 ? to[c][k] * j / k : to[c][last] + (to[c][k] - to[c][last]) * (j - last) / (k - last);
+            last = k;
+        }
+        for (int j = last + 1; j < 32; j++) to[c][j] = last < 0 ? j : clampi(to[c][last] + j - last, 0, to[c][last] ? 31 : 0);
+    }
+    for (int k = 0; k < FOREIGN_SLOTS; k++) {
+        struct Foreign* f = &foreign[k];
+        if (!f->t.primary || f->used != foreignFrame) continue;
+        for (int i = 0; i < 256; i++) {
+            if (!(i & 15)) continue;
+            timeMix(f->romPal[i], f->romPal[i & ~15], blend, weight, v);
+            f->pal[i] = (uint16_t) (to[0][v[0]] | to[1][v[1]] << 5 | to[2][v[2]] << 10);
+        }
     }
 }
 
@@ -708,7 +805,7 @@ static struct Foreign* foreignFor(const struct Snap* s, const struct Conn* k) {
         for (int p = 0; p < 16; p++) {
             uint32_t from = p < np ? k->primary : k->secondary;
             uint32_t pals = r32(from + 8);
-            for (int i = 0; i < 16; i++) f->pal[p * 16 + i] = (uint16_t) r16(pals + 32 * (uint32_t) p + 2 * (uint32_t) i);
+            for (int i = 0; i < 16; i++) f->pal[p * 16 + i] = f->romPal[p * 16 + i] = (uint16_t) r16(pals + 32 * (uint32_t) p + 2 * (uint32_t) i);
         }
     }
     f->used = foreignFrame;
@@ -1459,7 +1556,25 @@ struct Piece {
     bool hflip, vflip;
     bool copy;                               // a weather sprite repeated past the screen: margins only
     int rot, mat;                            // OAM affine mode (0 none, 1 affine, 3 double-size) and matrix
+    int dx, dy, uw, uh;                      // shown smaller (pk_wide_extras; uw 0: not): the whole sprite's box, from x, y
 };
+
+/** The pieces from..to, one sprite's, shown smaller as one. */
+static void shrinkPieces(struct Piece* p, int from, int to) {
+    int x0 = 1 << 20, y0 = 1 << 20, x1 = -(1 << 20), y1 = -(1 << 20);
+    for (int i = from; i < to; i++) {
+        if (p[i].x < x0) x0 = p[i].x;
+        if (p[i].y < y0) y0 = p[i].y;
+        if (p[i].x + p[i].w > x1) x1 = p[i].x + p[i].w;
+        if (p[i].y + p[i].h > y1) y1 = p[i].y + p[i].h;
+    }
+    for (int i = from; i < to; i++) {
+        p[i].dx = x0 - p[i].x;
+        p[i].dy = y0 - p[i].y;
+        p[i].uw = x1 - x0;
+        p[i].uh = y1 - y0;
+    }
+}
 
 // Weather (field_weather.h's GFXTAG_*: 0x1201 horizontal fog .. 0x1206 rain) is screen-space sprites the
 // game lays only over its own 240 px: fog, ash and sandstorm as 64 px grids, rain and bubbles at random.
@@ -1495,11 +1610,13 @@ static void hardwareWrap(struct Piece* p) {
 static int buildPieces(const struct Snap* s, struct Piece* out) {
     int nspr = C[PK_WIDE_MAX_SPRITES];
     bool offscreen[SPRITES_CAP] = { false };   // sprites the game hid only for being off screen
+    int small = -1;                            // the sprite shown smaller (pk_wide_extras)
     for (int i = 0; i < 16; i++) {
         const uint8_t* oe = s->objects + 0x24 * i;
         uint32_t flags = (uint32_t) oe[0] | (uint32_t) oe[1] << 8;
         int id = C[PK_WIDE_SPRITE_ID_OFF] >= 0 && C[PK_WIDE_SPRITE_ID_OFF] < 0x24 ? oe[C[PK_WIDE_SPRITE_ID_OFF]] : 0xFF;
         if ((flags & 1) && (flags & (1 << 14)) && !(flags & (1 << 13)) && id < nspr) offscreen[id] = true;
+        if (extras.gfx && (flags & 1) && (int) le16(oe + 4) == extras.gfx && id < nspr) small = id;   // expansion's u16 graphicsId
     }
     int n = 0;
     for (int k = 0; k < nspr && n < 256; k++) {
@@ -1542,6 +1659,7 @@ static int buildPieces(const struct Snap* s, struct Piece* out) {
             out[n].h = OBJ_DIMS[a0 >> 14][a1 >> 14][1];
             if (world && !revealed) hardwareWrap(&out[n]);
             n++;
+            if (id == small && !(rot & 1)) shrinkPieces(out, n - 1, n);
             uint32_t tmpl = (uint32_t) sp[0x14] | (uint32_t) sp[0x15] << 8 | (uint32_t) sp[0x16] << 16 | (uint32_t) sp[0x17] << 24;
             uint32_t tag = !(fl & 2) && tmpl ? r16(tmpl) : 0;   // struct SpriteTemplate starts with tileTag
             for (int k2 = -1; k2 <= 1 && tag >= WEATHER_TAG_FIRST && tag <= WEATHER_TAG_LAST; k2 += 2) {
@@ -1553,7 +1671,7 @@ static int buildPieces(const struct Snap* s, struct Piece* out) {
             }
             continue;
         }
-        int bx = x - cvx, by = y - cvy;
+        int bx = x - cvx, by = y - cvy, first = n;
         int cnt = (int) r8(table);
         int ss = C[PK_WIDE_SUBSPRITE_SIZE];   // 4: s8 x, y; 8 (Ruby / Sapphire): u16 x, y, read as s16, + 2 bytes' padding
         for (int j = 0; j < cnt && n < 256; j++) {
@@ -1576,6 +1694,7 @@ static int buildPieces(const struct Snap* s, struct Piece* out) {
             if (world && !revealed) hardwareWrap(&out[n]);
             n++;
         }
+        if (id == small && !(rot & 1)) shrinkPieces(out, first, n);
     }
     return n;
 }
@@ -1835,9 +1954,11 @@ static void drawGhosts(const struct Snap* s, int cx, int cy, int x0, int y0, int
                 if (onFrame(gx + xx, Y)) continue;   // the game's own view shows all that's there
                 int wl = windowLayers(gx + xx, Y);
                 if (!(wl & 0x10)) continue;
-                int px = g->hflip ? g->w - 1 - xx : xx;
-                int t = (yy / 8) * (g->w / 8) + px / 8;
-                uint8_t v = px4[t * 32 + (yy & 7) * 4 + (px & 7) / 2];
+                int px = xx, py = yy;
+                if (g->shrunk && !shrunk(g->w, g->h, &px, &py)) continue;
+                if (g->hflip) px = g->w - 1 - px;
+                int t = (py / 8) * (g->w / 8) + px / 8;
+                uint8_t v = px4[t * 32 + (py & 7) * 4 + (px & 7) / 2];
                 int ci = px & 1 ? v >> 4 : v & 15;
                 if (!ci) continue;
                 takenBuf[J][X] = 1;
@@ -1876,6 +1997,7 @@ static void drawRegion(const struct Snap* s, int cx, int cy, int href, int vref,
     PW_MARK(dr0);
     foreignFrame++;
     for (int i = 0; i < MAX_CONNS; i++) connForeign[i] = i < s->nconn ? foreignFor(s, &s->conn[i]) : NULL;
+    lightForeign(s);
     PW_MARK(dr1);
     PW_ADD(4, dr0, dr1);
     for (int j = 0; j < h; j++) {
@@ -2037,22 +2159,30 @@ static void drawObjects(const struct Snap* s, int cx, int cy, int x0, int y0, in
         if (p[i].mode == 2) continue;   // an OBJ window shape, not drawn
         int sw = p[i].w, sh = p[i].h;
         int bw = p[i].rot == 3 ? 2 * sw : sw, bh = p[i].rot == 3 ? 2 * sh : sh;   // the box it covers on screen
-        if (p[i].x + bw <= x0 || p[i].x >= x1 || p[i].y + bh <= y0 || p[i].y >= y1) continue;
+        int ox = p[i].x, oy = p[i].y;
+        bool small = p[i].uw > 0;
+        if (small) {   // (anywhere in the whole sprite's box)
+            ox += p[i].dx;
+            oy += p[i].dy;
+            bw = p[i].uw;
+            bh = p[i].uh;
+        }
+        if (ox + bw <= x0 || ox >= x1 || oy + bh <= y0 || oy >= y1) continue;
         // Wholly on the frame: nothing of it reaches the margins (Route 113's ash is dozens of these, a 3DS's whole frame).
-        if (frameTaken && p[i].x >= 0 && p[i].y >= 0 && p[i].x + bw <= PK_WIDE_W && p[i].y + bh <= PK_WIDE_H) continue;
+        if (frameTaken && ox >= 0 && oy >= 0 && ox + bw <= PK_WIDE_W && oy + bh <= PK_WIDE_H) continue;
         int m = p[i].mat;   // an affine sprite's matrix: the frame's OAM affineParams from entry 4 * m
         int pa = (int16_t) oam[(4 * m) * 4 + 3], pb = (int16_t) oam[(4 * m + 1) * 4 + 3];
         int pc = (int16_t) oam[(4 * m + 2) * 4 + 3], pd = (int16_t) oam[(4 * m + 3) * 4 + 3];
         for (int yy = 0; yy < bh; yy++) {
-            int Y = p[i].y + yy, J = Y - y0;
+            int Y = oy + yy, J = Y - y0;
             if (Y < y0 || Y >= y1) continue;
             useLine(Y);
             if (!(io(0) & 0x1000)) continue;   // OBJ off on this line
-            for (int xx = x0 > p[i].x ? x0 - p[i].x : 0; xx < bw; xx++) {
-                int X = p[i].x + xx - x0;
+            for (int xx = x0 > ox ? x0 - ox : 0; xx < bw; xx++) {
+                int X = ox + xx - x0;
                 if (X >= w) break;
-                if (frameTaken && onFrame(p[i].x + xx, Y)) {
-                    xx = PK_WIDE_W - p[i].x - 1;   // on past the frame
+                if (frameTaken && onFrame(ox + xx, Y)) {
+                    xx = PK_WIDE_W - ox - 1;   // on past the frame
                     continue;
                 }
                 int px, py;
@@ -2061,20 +2191,28 @@ static void drawObjects(const struct Snap* s, int cx, int cy, int x0, int y0, in
                     py = (pc * (xx - bw / 2) + pd * (yy - bh / 2) + (sh << 7)) >> 8;
                     if (px < 0 || px >= sw || py < 0 || py >= sh) continue;
                 } else {
-                    px = p[i].hflip ? sw - 1 - xx : xx;
-                    py = p[i].vflip ? sh - 1 - yy : yy;
+                    px = xx;
+                    py = yy;
+                    if (small) {
+                        if (!shrunk(bw, bh, &px, &py)) continue;
+                        px += p[i].dx;
+                        py += p[i].dy;
+                        if (px < 0 || px >= sw || py < 0 || py >= sh) continue;
+                    }
+                    if (p[i].hflip) px = sw - 1 - px;
+                    if (p[i].vflip) py = sh - 1 - py;
                 }
                 int t = p[i].tile + (py / 8) * (p[i].w / 8) + px / 8;   // 1D mapping
                 const uint8_t* line = vram + 0x10000 + ((uint32_t) (t * 32 + (py & 7) * 4) & 0x7FFF);
-                if (!(p[i].rot & 1) && !(line[0] | line[1] | line[2] | line[3])) {
+                if (!small && !(p[i].rot & 1) && !(line[0] | line[1] | line[2] | line[3])) {
                     xx += p[i].hflip ? px & 7 : 7 - (px & 7);   // nothing in this tile's row: Route 113's ash is mostly this
                     continue;
                 }
                 uint8_t v = line[(px & 7) / 2];
                 int ci = px & 1 ? v >> 4 : v & 15;
                 if (!ci || takenBuf[J][X]) continue;
-                if (p[i].copy && onFrame(p[i].x + xx, Y)) continue;   // the real frame has its own
-                int wl = windowLayers(p[i].x + xx, Y);
+                if (p[i].copy && onFrame(ox + xx, Y)) continue;   // the real frame has its own
+                int wl = windowLayers(ox + xx, Y);
                 if (!(wl & 0x10)) continue;
                 takenBuf[J][X] = 1;
                 if (p[i].prio > OBJ_PRIO(J, X)) continue;
@@ -2624,6 +2762,7 @@ int pk_wide_frame_w(void) { return gbGame ? PK_WIDE_GB_W : PK_WIDE_W; }
 int pk_wide_frame_h(void) { return gbGame ? PK_WIDE_GB_H : PK_WIDE_H; }
 
 int pk_wide_configure(uint32_t crc) {
+    pk_wide_extras(0, 0, 0, 0);
     lastFault = 0;
     gbGame = crc && pk_wide_gb_configure(crc);
     if (gbGame) {
@@ -4097,6 +4236,7 @@ static void ringRow(uint32_t* to, int wx, int wy, int n) {
 static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out, struct PkWideView v, int cx, int cy, int enabled, uint32_t alpha, bool copyFrame) {
     foreignFrame++;
     for (int i = 0; i < MAX_CONNS; i++) connForeign[i] = i < s->nconn ? foreignFor(s, &s->conn[i]) : NULL;
+    lightForeign(s);
     useLine(0);
     // Anything that changes every cell starts them over.
     uint32_t key = 2166136261u;

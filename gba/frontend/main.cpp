@@ -38,6 +38,7 @@
 #include "auto_state.h"
 #include "state_calendar.h"
 #include "gba_dex.h"       // (POKEDEX: the game's own Pokedex data and pictures, read from its ROM)
+#include "gba_smol.h"
 #include "gba_companion.h" // (COMPANION: the party, bag and place, read from the paused game)
 #include "gba_guides.h"    // (COMPANION's GUIDE)
 #include "companion_types.h"
@@ -191,6 +192,9 @@ const std::vector<Setting>& SettingsList()
           "ON: A CLICK OF THE RIGHT STICK (C ON A KEYBOARD) ZOOMS OUT IN STEPS TO SHOW MORE OF THE MAP, AND THE RIGHT STICK "
           "(I, J, K, L) LOOKS AROUND IT. MENUS AND BATTLES COME BACK CLOSE BY THEMSELVES. RUBY, SAPPHIRE, EMERALD, FIRERED, "
           "LEAFGREEN, ULTRA VIOLET AND MONOMYTH." },
+        { "zoom_level", "ZOOM DISTANCE", { { "1", "1X" }, { "1.5", "1.5X" }, { "2", "2X" }, { "99", "FARTHEST" } }, "2",
+          "HOW FAR THE MAP IS SHOWN FROM: 2X SHOWS TWICE AS MUCH EACH WAY. THE ZOOM BUTTON ON THE SCREEN CHANGES IT TOO. "
+          "NEEDS ZOOM AND LOOK AROUND." },
         { "zoom_text", "AUTO ZOOM IN", onOff, "1",
           "ON: A TEXT BOX BRINGS A ZOOMED-OUT VIEW BACK CLOSE WHILE YOU READ IT. MENUS AND BATTLES ALWAYS DO." },
         { "day_night", "DAY AND NIGHT", onOff, "0",
@@ -768,6 +772,10 @@ struct App
     std::vector<uint32_t> zoomBuf = std::vector<uint32_t>((size_t)PkWideCamera::Camera::MaxW * PkWideCamera::Camera::MaxH);
     PkWideCamera::Window zoomWin;
     bool zoomShown = false;
+    std::string zoomSetting;     // ZOOM DISTANCE as last seen
+    float zoomWanted = 1;        // how much more of the map is wanted (1: the plain view)
+    SDL_Texture* zoomBig = nullptr; // SHARP while zoomed: the picture a whole number of times larger
+    int zoomBigW = 0, zoomBigH = 0;
     int wideExtra = -1;
     bool paused = false;
     Menu pause;
@@ -1291,7 +1299,7 @@ struct App
         CompanionTypes::fairy = false;
         CompanionTypes::romChart.clear();
         dexPicFor = -1;
-        pkWide = pk_wide_configure(doCrc32(sold.data(), sold.size())) != 0;
+        ZoomTable(sold.empty() ? rom : sold);
         {
             // (GAMEPLAY: what this ROM's own code lets through; INSTANT TEXT and REUSABLE TMS written now.)
             const std::vector<uint8_t>& id = sold.empty() ? rom : sold;
@@ -1332,7 +1340,7 @@ struct App
             fprintf(stderr, "[gba] gameplay: level cap sites %zu\n", gpCap.size());
         }
         camera.Reset();
-        camera.level = 0;
+        zoomSetting.clear(); // (ZOOM DISTANCE again: ZoomFrame)
         zoomShown = false;
         fprintf(stderr, "[gba] zoom: %s\n", pkWide ? "this game is known" : "off for this game");
         game = g;
@@ -1683,6 +1691,13 @@ struct App
         if (ren) SDL_GetRendererOutputSize(ren, &ow, &oh);
         camera.viewW = ow;
         camera.viewH = oh;
+        // (ZOOM DISTANCE, as set or as last picked with the stick: the step nearest to it on this screen.)
+        if (zoomSetting != set.Get("zoom_level"))
+        {
+            zoomSetting = set.Get("zoom_level");
+            zoomWanted = std::max(1.0f, (float)atof(zoomSetting.c_str()));
+        }
+        camera.level = ZoomOn() ? camera.LevelFor(zoomWanted) : 0;
         camera.zoomOnText = set.Get("zoom_text") == "1";
         const int dirs = pads.Dirs();
         camera.walking = !paused && ((GameKeys() & 0xF0) != 0 || dirs);
@@ -1693,17 +1708,20 @@ struct App
         if (key[SDL_SCANCODE_K]) sy = 1;
         camera.stickX = paused ? 0 : sx;
         camera.stickY = paused ? 0 : sy;
-        const PkWideCamera::Window w = camera.Frame(pk_wide_scene(), (int64_t)SDL_GetPerformanceCounter() * 1000000000LL / (int64_t)SDL_GetPerformanceFrequency());
+        // (Whole seconds apart: a nanosecond counter times 1e9 overflowed, and the camera jumped every 18 seconds.)
+        const uint64_t ticks = SDL_GetPerformanceCounter(), hz = SDL_GetPerformanceFrequency();
+        const int64_t now = (int64_t)(ticks / hz * 1000000000ULL + ticks % hz * 1000000000ULL / hz);
+        const PkWideCamera::Window w = camera.Frame(pk_wide_scene(), now);
         // (The plain 1x view on the player: the widescreen picture as it is, WIDE only noting the memory.)
         const bool inside = w.valid && w.x >= -e && w.y >= 0 && w.x + w.w <= GbaW + e && w.y + w.h <= GbaH;
         // (Tests: GBAW_ZOOM_LOG=file, the camera every 30 frames.)
         static FILE* zlog = getenv("GBAW_ZOOM_LOG") ? fopen(getenv("GBAW_ZOOM_LOG"), "w") : nullptr;
         static int zframes = 0;
-        if (zlog && ++zframes % 30 == 0)
+        if (zlog && ++zframes % (getenv("GBAW_ZOOM_ALL") ? 1 : 30) == 0)
         {
-            fprintf(zlog, "frame %d scene %d score %d level %d view %dx%d win %d,%d %dx%d scale %.3f plain %d inside %d extra %d shown %d"
+            fprintf(zlog, "frame %d scene %d score %d level %d view %dx%d win %d,%d %dx%d scale %.3f plain %d inside %d extra %d shown %d close %d"
                     " dispcnt %04x bgcnt %04x %04x %04x %04x take %d ms %.2f max %.2f draw %.2f\n",
-                    zframes, pk_wide_scene(), pk_wide_last_score(), camera.level, ow, oh, w.x, w.y, w.w, w.h, w.scale, (int)camera.Plain(), (int)inside, e, (int)shown,
+                    zframes, pk_wide_scene(), pk_wide_last_score(), camera.level, ow, oh, w.x, w.y, w.w, w.h, w.scale, (int)camera.Plain(), (int)inside, e, (int)shown, (int)camera.Close(),
                     core->busRead16(core, 0x04000000), core->busRead16(core, 0x04000008), core->busRead16(core, 0x0400000A),
                     core->busRead16(core, 0x0400000C), core->busRead16(core, 0x0400000E), pk_wide_take_fail, zoomCost, zoomCostMax, zoomDrawCost);
             zoomCostMax = 0;
@@ -1763,9 +1781,56 @@ struct App
             return;
         }
         const int l = camera.Cycle();
+        zoomWanted = camera.Factor(l) + 0.001f;
         char t[48];
         snprintf(t, sizeof t, "ZOOM %.1fX", camera.Factor(l));
         Toast(l == 0 ? "ZOOM 1X" : t, 1200);
+    }
+
+    // The ZOOM button on the screen: ZOOM DISTANCE's next choice that this screen shows any farther, and kept.
+    void ZoomStep()
+    {
+        for (const Setting& z : SettingsList())
+        {
+            if (strcmp(z.key, "zoom_level")) continue;
+            std::string next = z.values[0].first;
+            for (const auto& v : z.values)
+                if (camera.LevelFor((float)atof(v.first.c_str())) > camera.level) { next = v.first; break; }
+            set.values[z.key] = next;
+            set.Save();
+            char t[48];
+            snprintf(t, sizeof t, "ZOOM %.3gX", std::round(camera.Factor(camera.LevelFor((float)atof(next.c_str()))) * 10) / 10);
+            Toast(t, 1200);
+        }
+    }
+
+    // ZOOM's addresses for this game: by its CRC, or from the table a game built for FullDex carries: "FULLDEX-ZOOM-1",
+    // how many values follow, then PK_WIDE_*'s in their order (the camera pan's own address, not how far it is), the object shown
+    // smaller (its graphics id, num, den) and gTimeBlend's address.
+    void ZoomTable(const std::vector<uint8_t>& r)
+    {
+        const uint32_t crc = doCrc32(r.data(), r.size());
+        static const char mark[16] = "FULLDEX-ZOOM-1";
+        const auto at = std::search(r.begin(), r.end(), mark, mark + sizeof mark);
+        const size_t from = at - r.begin() + sizeof mark;
+        int32_t v[PK_WIDE_ADDRS + 4] = {};
+        auto word = [&](size_t i) { return (uint32_t)r[i] | (uint32_t)r[i + 1] << 8 | (uint32_t)r[i + 2] << 16 | (uint32_t)r[i + 3] << 24; };
+        bool own = at != r.end() && from + 4 + sizeof v <= r.size() && word(from) >= PK_WIDE_ADDRS + 4;
+        if (own)
+        {
+            for (size_t i = 0; i < PK_WIDE_ADDRS + 4; i++) v[i] = (int32_t)word(from + 4 + i * 4);
+            v[PK_WIDE_PAN_OFF] -= v[PK_WIDE_CAMERA_OFFSET];
+            // (In pokeemerald-expansion's family, as Emerald Imperium.)
+            own = pk_wide_add_derived(crc, 0x9C31CC4B, v, PK_WIDE_ADDRS) != 0;
+        }
+        pk_wide_tiles_decoder([](const uint8_t* src, size_t avail, uint8_t* dst, uint32_t cap) -> uint32_t {
+            if (!GbaSmol::IsSmol(src, avail)) return 0;
+            const std::vector<uint8_t> out = GbaSmol::Decode(src, avail, cap);
+            std::copy(out.begin(), out.end(), dst);
+            return (uint32_t)out.size();
+        });
+        pkWide = pk_wide_configure(crc) != 0;
+        if (own && pkWide) pk_wide_extras(v[PK_WIDE_ADDRS], v[PK_WIDE_ADDRS + 1], v[PK_WIDE_ADDRS + 2], (uint32_t)v[PK_WIDE_ADDRS + 3]);
     }
 
     void RunFrame(bool sound, bool ff = false, bool shown = true)
@@ -2030,7 +2095,7 @@ struct App
 #endif
         if (IsSettingsPage())
         {
-            static const char* const display[] = { "widescreen", "fullscreen", "scaling", "hd_filter", "lcd", "colour", "zoom", "zoom_text", "day_night", "follower", "nav_style", "repel_prompt", "show_fps" };
+            static const char* const display[] = { "widescreen", "fullscreen", "scaling", "hd_filter", "lcd", "colour", "zoom", "zoom_level", "zoom_text", "day_night", "follower", "nav_style", "repel_prompt", "show_fps" };
             static const char* const sound[] = { "volume", "ff_mute" };
             static const char* const controls[] = { "gba_start", "buttons", "fast_lock", "ff_speed", "fast_button", "auto_state", "auto_resume" };
             static const char* const gameplay[] = { "instant_text", "reusable_tms", "no_hms", "exp_share", "shiny_alert", "item_popups", "move_advice", "egg_preview", "level_cap", "run_indoors", "wild_encounters", "shiny_odds", "battle_speed", "text_speed", "bike_speed", "surf_speed", "fly_on", "flight_clouds" };
@@ -4471,7 +4536,7 @@ struct App
         using namespace GbaGlass;
         static const struct { const char* key; int icon; } icons[] = {
             { "widescreen", IC_RATIO }, { "fullscreen", IC_FULLSCREEN }, { "scaling", IC_EXPAND }, { "hd_filter", IC_SPARKLE },
-            { "lcd", IC_GRID }, { "colour", IC_MONITOR }, { "zoom", IC_EXPAND }, { "zoom_text", IC_EXPAND }, { "repel_prompt", IC_INFO }, { "show_fps", IC_GAUGE }, { "volume", IC_SPEAKER }, { "ff_mute", IC_FAST },
+            { "lcd", IC_GRID }, { "colour", IC_MONITOR }, { "zoom", IC_EXPAND }, { "zoom_level", IC_EXPAND }, { "zoom_text", IC_EXPAND }, { "repel_prompt", IC_INFO }, { "show_fps", IC_GAUGE }, { "volume", IC_SPEAKER }, { "ff_mute", IC_FAST },
             { "gba_start", IC_PAD }, { "buttons", IC_PAD }, { "ff_speed", IC_FAST }, { "fast_button", IC_FAST }, { "fast_lock", IC_FAST },
             { "auto_state", IC_SAVE }, { "auto_resume", IC_LOAD },
             { "instant_text", IC_INFO }, { "reusable_tms", IC_CHIP }, { "no_hms", IC_CHIP }, { "exp_share", IC_POKEBALL }, { "shiny_alert", IC_SPARKLE }, { "item_popups", IC_INFO }, { "move_advice", IC_INFO }, { "egg_preview", IC_POKEBALL }, { "level_cap", IC_CHIP }, { "run_indoors", IC_FAST }, { "wild_encounters", IC_GLOBE }, { "shiny_odds", IC_SPARKLE }, { "battle_speed", IC_FAST }, { "text_speed", IC_FAST }, { "bike_speed", IC_FAST }, { "surf_speed", IC_FAST }, { "day_night", IC_SPARKLE }, { "follower", IC_POKEBALL }, { "nav_style", IC_GRID } };
@@ -5628,6 +5693,12 @@ struct App
         const bool hd = set.Get("hd_filter") == "1", colour = set.Get("colour") == "1", lcd = set.Get("lcd") == "1";
         const SDL_Rect src = { 0, 0, w.w, w.h };
         const SDL_Rect dst = { (int)std::floor(w.offX), (int)std::floor(w.offY), (int)std::ceil(w.w * w.scale), (int)std::ceil(w.h * w.scale) };
+        // (Where the game's own picture is, for its HD sprite: drawn over it here as at 1x.)
+        const int pw = GbaW + 2 * wideExtra;
+        auto pic = [&](float x, float y, float k) {
+            const int left = (int)lround(x + (-wideExtra - w.x) * k), top = (int)lround(y - w.y * k);
+            return SDL_Rect{ left, top, (int)lround(pw * k), (int)lround(GbaH * k) };
+        };
         if (hd || colour)
         {
             if (colour && colourLut.empty()) BuildColourLut();
@@ -5672,6 +5743,7 @@ struct App
                 const SDL_Rect r = { 0, 0, ow, oh };
                 SDL_UpdateTexture(zoomHdTex, &r, fxOut.data(), ow * 4);
                 SDL_RenderCopy(ren, zoomHdTex, &r, &dst);
+                DrawHdSprite(pic(w.offX, w.offY, w.scale), pw, colour);
                 if (lcd) DrawLcd(dst, w.w, w.h);
                 return;
             }
@@ -5682,8 +5754,36 @@ struct App
             if (!zoomTex) return;
         }
         SDL_UpdateTexture(zoomTex, &src, colour ? fxSrc.data() : zoomBuf.data(), w.w * 4);
+        const int n = (int)std::ceil(w.scale - 0.001f);
+        if (set.Get("scaling") != "smooth" && std::fabs(w.scale - n) > 0.001f && w.w * n <= maxTex && w.h * n <= maxTex)
+        {
+            // As SHARP at 1x: a whole number of times first, then smoothly to its size, so every pixel is as wide as the next.
+            if (!zoomBig || zoomBigW < w.w * n || zoomBigH < w.h * n)
+            {
+                if (zoomBig) SDL_DestroyTexture(zoomBig);
+                // (With room to spare: the size changes with every frame of the camera's motion.)
+                zoomBigW = std::min(maxTex, std::max(zoomBigW, (w.w * n + 511) / 512 * 512));
+                zoomBigH = std::min(maxTex, std::max(zoomBigH, (w.h * n + 511) / 512 * 512));
+                zoomBig = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, zoomBigW, zoomBigH);
+                if (zoomBig) SDL_SetTextureScaleMode(zoomBig, SDL_ScaleModeLinear);
+            }
+            if (zoomBig)
+            {
+                SDL_SetTextureScaleMode(zoomTex, SDL_ScaleModeNearest);
+                SDL_SetRenderTarget(ren, zoomBig);
+                const SDL_Rect bd = { 0, 0, w.w * n, w.h * n };
+                SDL_RenderCopy(ren, zoomTex, &src, &bd);
+                DrawHdSprite(pic(0, 0, (float)n), pw, colour);
+                SDL_SetRenderTarget(ren, nullptr);
+                const SDL_FRect to = { w.offX, w.offY, w.w * w.scale, w.h * w.scale };
+                SDL_RenderCopyF(ren, zoomBig, &bd, &to);
+                if (lcd) DrawLcd(dst, w.w, w.h);
+                return;
+            }
+        }
         SDL_SetTextureScaleMode(zoomTex, set.Get("scaling") == "smooth" ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
         SDL_RenderCopy(ren, zoomTex, &src, &dst);
+        DrawHdSprite(pic(w.offX, w.offY, w.scale), pw, colour);
         if (lcd) DrawLcd(dst, w.w, w.h);
     }
 
@@ -6083,6 +6183,7 @@ struct App
         settingsRect = UiRect();
         touchLayout = Touch::Make(ui.w, ui.h);
         Touch::Apply(touchLayout, touchProfile, ui.w, ui.h);
+        touchLayout.canZoom = ZoomOn();
         bool any = true;
         if (screen == LIST) DrawList(ui);
         else if (screen == SETTINGS) DrawSettings(ui);
@@ -6498,6 +6599,7 @@ struct App
                     if (m & (1u << Touch::MENU)) in.menu = true;
                     // (The >> button on the screen: a tap turns fast forward on, another off.)
                     if (m & (1u << Touch::FAST)) fastToggle = !fastToggle;
+                    if (m & (1u << Touch::ZOOM)) ZoomStep();
 #ifdef GBAW_EMBEDDED
                     // (FULLDEX NAV: its button opens and closes the watch; a tap on an app uses it, one off the
                     // watch and the controls closes it.)

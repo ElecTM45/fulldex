@@ -99,7 +99,8 @@ inline size_t Instructions(const uint8_t* lo, size_t loSize, const uint16_t* sym
 // Whether src starts with a smol tile-data header (modes 1..6; mode 0 is LZ77, whose id byte is 0x10).
 inline bool IsSmol(const uint8_t* src, size_t avail) { return avail >= 8 && (src[0] & 0x0F) >= 1 && (src[0] & 0x0F) <= 6; }
 // The decoded bytes, or none if it isn't valid smol data.
-inline std::vector<uint8_t> Decode(const uint8_t* src, size_t avail)
+// (Pictures are 8 KB at most; a tileset, up to 32 KB.)
+inline std::vector<uint8_t> Decode(const uint8_t* src, size_t avail, size_t most = 8192)
 {
     std::vector<uint8_t> lo(LO_MAX);
     std::vector<uint16_t> sym(SYM_MAX);
@@ -110,7 +111,7 @@ inline std::vector<uint8_t> Decode(const uint8_t* src, size_t avail)
     const size_t imageSize = h0 >> 4 & 0x3FFF, symSize = h0 >> 18 & 0x3FFF;
     const size_t bitstreamSize = h1 >> 6 & 0x1FFF, loSize = h1 >> 19 & 0x1FFF;
     const size_t outBytes = imageSize * 4;
-    if (mode < 1 || mode > 6 || !loSize || !symSize || loSize > (size_t)LO_MAX || outBytes > 8192) return {};
+    if (mode < 1 || mode > 6 || !loSize || !symSize || loSize > (size_t)LO_MAX || outBytes > most) return {};
     const size_t data = 8;
     const bool loEncoded = mode >= 4, symEncoded = mode == 2 || mode == 3 || mode >= 5, symDelta = mode == 3 || mode == 6;
     size_t loFreqs = 0, symFreqs = 0, streamWord = 0;
