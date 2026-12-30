@@ -84,6 +84,7 @@ extern "C" int pk_wide_take_fail;   // pk_wide.c, test log only
 #include <switch.h>
 #endif
 
+#include "perf_log.h"
 #include "android.h"
 #include "games.h"
 #include "gameplay.h"
@@ -522,6 +523,7 @@ void Note(const char* fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    Perf().Line("%s", buf);
 #if defined(__ANDROID__)
     SDL_Log("%s", buf);
 #else
@@ -780,6 +782,7 @@ struct App
     // The field's text and menus, drawn over the zoomed map at the size they have at 1x (pk_wide_ui).
     std::vector<uint32_t> uiPix = std::vector<uint32_t>((size_t)GbaW * GbaH);
     bool uiShown = false, uiAsked = false, uiStuck = false;
+    int uiMissed = 0;   // text frames that came whole though asked apart
     SDL_Texture* uiLayerTex = nullptr;
     SDL_Texture* uiLayerBig = nullptr;
     int uiLayerN = 0;
@@ -1446,6 +1449,7 @@ struct App
             char what[16] = {}, arg[512] = {};
             int f = 0, hold = 2;
             const int got = sscanf(text.substr(pos, end - pos).c_str(), "%15s %d %511s %d", what, &f, arg, &hold);
+            if (!strcmp(what, "key")) std::replace(arg, arg + strlen(arg), '_', ' ');   // (Left_Shift)
             if (got >= 2 && what[0] != '#') script.push_back({ f, what, arg, got >= 4 ? hold : 2 });
             pos = end + 1;
         }
@@ -1730,8 +1734,10 @@ struct App
         camera.level = ZoomOn() ? camera.LevelFor(zoomWanted) : 0;
         // (Menus and text go over the map at their own size (DrawUiLayer), so they needn't bring the view close - unless
         // this game's can't be told from its map.)
-        if (pk_wide_scene() != PK_WIDE_SCENE_TEXT) uiStuck = false;
-        else if (shown && uiAsked && ui < 0) uiStuck = true;
+        // (Not from a frame or two: coming back from a menu the first ones are drawn whole.)
+        if (pk_wide_scene() != PK_WIDE_SCENE_TEXT || ui >= 0) uiMissed = 0;
+        else if (shown && uiAsked) uiMissed++;
+        uiStuck = uiMissed > 20;
         camera.zoomOnText = uiStuck || set.Get("text_close") == "1";
         // (A room, a small cave: no farther than it fills the screen. A map with others beside it never ends there.)
         int mapW = 0, mapH = 0;
@@ -1791,6 +1797,7 @@ struct App
         pk_wide_view(core, frame240.data(), zoomBuf.data(), v, nullptr);
         zoomCost = (double)(SDL_GetPerformanceCounter() - zt0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
         zoomCostMax = std::max(zoomCostMax, zoomCost);
+        Perf().Add(PerfLog::VIEW, zoomCost);
         if (flying)
         {
             pk_flight_draw_wide(zoomBuf.data(), v.w, v.h, v.x, v.y);   // (its clouds over the whole picture)
@@ -1896,7 +1903,43 @@ struct App
         pkWide = pk_wide_configure(crc) != 0;
         if (own && pkWide) pk_wide_extras(v[PK_WIDE_ADDRS], v[PK_WIDE_ADDRS + 1], v[PK_WIDE_ADDRS + 2], (uint32_t)v[PK_WIDE_ADDRS + 3]);
         if (own && pkWide) pk_wide_berries(v + PK_WIDE_ADDRS + 4);
+        pk_wide_cut(1);
         pk_wide_cache(2); // (the map kept between frames, only what changed drawn again: the same picture in half the time)
+    }
+
+    // The performance log's (perf_log.h): what is on screen.
+    std::string PerfWhere(bool vsync)
+    {
+        int g = -1, n = -1;
+        if (pkWide) pk_wide_map_at(GbaW / 2, GbaH / 2, &g, &n);
+        char t[160];
+        snprintf(t, sizeof t, "mapa %d.%d escena %d zoom %.2f ventana %dx%d%s %s", g, n, pkWide ? pk_wide_scene() : -1, camera.level ? camera.Factor(camera.level) : 1.0f,
+                 zoomShown ? zoomWin.w : GbaW + 2 * wideExtra, zoomShown ? zoomWin.h : GbaH, uiShown ? " +texto" : "", vsync ? "pantalla" : "reloj");
+        return t;
+    }
+
+    // SAVE LOG: into the phone's Downloads (or the app's folder), for sending on. Nothing in it says whose phone it is.
+    void SavePerfLog()
+    {
+        SDL_RendererInfo info{};
+        SDL_GetRendererInfo(ren, &info);
+        int w = 0, h = 0;
+        SDL_GetRendererOutputSize(ren, &w, &h);
+        char t[200];
+        snprintf(t, sizeof t, "FullDex: registro de rendimiento\njuego %s, dibuja %s, pantalla %dx%d, nucleos %d\n", gameCode.c_str(), info.name ? info.name : "?", w, h, SDL_GetCPUCount());
+        std::string head = t;
+        for (const char* k : { "zoom_level", "zoom", "text_close", "scaling", "hd_filter", "lcd", "colour", "day_night", "follower", "ff_speed", "fullscreen", "widescreen" })
+            head += std::string(k) + "=" + set.Get(k) + " ";
+        const std::string text = Perf().Text(head + "\n");
+#if defined(__ANDROID__)
+        const std::string at = Android::SaveLog(text);
+        Toast(at.empty() ? "THE LOG COULDN'T BE SAVED" : UiLang::F("LOG SAVED: {0}", { at }), 5000);
+#else
+        const std::string at = data + "/fulldex-log.txt";
+        FILE* f = fopen(at.c_str(), "w");
+        if (f) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
+        Toast(f ? UiLang::F("LOG SAVED: {0}", { at }) : "THE LOG COULDN'T BE SAVED", 5000);
+#endif
     }
 
     void RunFrame(bool sound, bool ff = false, bool shown = true)
@@ -1924,7 +1967,15 @@ struct App
         if (!paused) ShinyAlertFrame();
         if (!paused) ItemPopupFrame();
         if (!paused) LevelCapFrame();
+        // (Fast forward's frames that nobody sees: played, not drawn. Half their cost.)
+        const bool unseen = !shown && core->platform(core) == mPLATFORM_GBA && !pk_wide_frame_drawn();
+        if (core->platform(core) == mPLATFORM_GBA) ((struct GBA*)core->board)->video.frameskipCounter = unseen ? 1 : 0;
+        const auto t0 = PerfLog::Clock::now();
         core->runFrame(core);
+        const auto t1 = PerfLog::Clock::now();
+        const double viewBefore = Perf().sum[PerfLog::VIEW];
+        Perf().Add(shown ? PerfLog::SHOWN : PerfLog::HIDDEN, PerfLog::Ms(t0, t1));
+        Perf().frames++;
         fly.FrameEnded();
         if (!paused) { FlyFrame(); TmFrame(); }
         FogUndo();
@@ -1948,6 +1999,7 @@ struct App
         Sound(sound, ff);
         fpsFrames += shown; // (the pictures shown: fast forward runs several frames for each)
         fpsRun++;
+        Perf().Add(PerfLog::REST, PerfLog::Ms(t1, PerfLog::Clock::now()) - (Perf().sum[PerfLog::VIEW] - viewBefore));
         gameFrames++;
 #ifdef GBAW_EMBEDDED
         autoStatePlayed = true;
@@ -2213,7 +2265,7 @@ struct App
         }
         if (pausePage == P_SETTINGS)
         {
-            for (const char* l : { "DISPLAY", "SOUND", "CONTROLS", "GAMEPLAY", "RESET GAME", "BACK" }) pause.items.push_back({ l, "" });
+            for (const char* l : { "DISPLAY", "SOUND", "CONTROLS", "GAMEPLAY", "SAVE LOG", "RESET GAME", "BACK" }) pause.items.push_back({ l, "" });
             return;
         }
         if (pausePage == P_QUIT || pausePage == P_RESET)
@@ -4583,6 +4635,7 @@ struct App
                 BuildPause();
                 pause.selected = 0;
             }
+            else if (item == "SAVE LOG") SavePerfLog();
             else if (item == "RESET GAME") GoPage(P_RESET, "CANCEL");
             return;
         }
@@ -4715,6 +4768,8 @@ struct App
                 else if (l == "GAMEPLAY")
                     link(i, "GAMEPLAY", IC_SPARKLE, "", "Instant text, reusable TMs, wild encounters",
                          "Changes to how the game plays, made in the running game only: instant text, TMs kept after use, running indoors and how many wild Pok\xC3\xA9" "mon turn up.");
+                else if (l == "SAVE LOG")
+                    link(i, "SAVE LOG", IC_GAUGE, "", "How fast the game has been running", "Writes a text file with the frames a second and where the time went, to send when the game runs slow. It holds nothing personal.");
                 else if (l == "RESET GAME")
                     link(i, "RESET GAME", IC_REWIND, "", "Start again from the title screen", "Restarts the game. Progress since your last save in the game will be lost.");
             }
@@ -6836,6 +6891,7 @@ struct App
                 SDL_PushEvent(&e);
                 l.done++;
             }
+            if (l.what == "log" && down) { SavePerfLog(); l.done++; }   // "log FRAME x"
             if (l.what == "click" && (down || up))
             {
                 // "click FRAME X,Y [HOLD]": a mouse click, without synthetic finger events.
@@ -6964,6 +7020,7 @@ struct App
         const bool canLock = realTime && !getenv("GBAW_TEST_CLOCK");
         bool lockToVsync = false;
         PresentClock presentClock;
+        FastBudget fast;
         int vsyncCount = 0, lastEven = 0;
         if (realTime) Note("screen %d Hz", refresh);
         Uint64 vsyncCheckStart = SDL_GetPerformanceCounter();
@@ -7017,6 +7074,8 @@ struct App
             const double dt = (double)(now - last) / freq;
             last = now;
             const unsigned long long framesBefore = gameFrames;
+            double shownMs = 0;
+            int asked = 1;
             if (core && screen == PLAY && !paused)
             {
                 int run = 1;
@@ -7051,7 +7110,26 @@ struct App
                     tapSlow = speed > 1 && dirs && !fastToggle && !freeWalk && SDL_GetTicks() - tapSince < 250;
                     if (tapSlow) speed = 1;
                 }
-                for (int i = 0; i < run * speed; i++) RunFrame(true, speed > 1, i == run * speed - 1);
+                asked = speed;
+                if (speed <= 1 || !realTime)
+                    for (int i = 0; i < run * speed; i++) RunFrame(true, speed > 1, i == run * speed - 1);
+                else if (run > 0)
+                {
+                    // (As many as fit before the next picture is due, not more the later it is: FastBudget.)
+                    const int least = std::min(run, 2), n = least * speed;
+                    const auto t0 = PerfLog::Clock::now();
+                    for (int i = 0; i < n; i++)
+                    {
+                        const auto t = PerfLog::Clock::now();
+                        const bool last = fast.Last(i, n, least, PerfLog::Ms(t0, t));
+                        RunFrame(true, true, last);
+                        const double ms = PerfLog::Ms(t, PerfLog::Clock::now());
+                        if (!last) { FastBudget::Mean(fast.hidden, ms); continue; }
+                        shownMs = ms;
+                        if (i < n - 1) Perf().cut++;
+                        break;
+                    }
+                }
                 if (run > 0) { SceneFrame(); FogFrame(); DayNightFrame(); FollowerFrame(); }
             }
             else
@@ -7065,13 +7143,20 @@ struct App
                 if (ra->pop(ra->ud, msg, sizeof msg) && msg[0]) Toast(msg, 4000);
             }
 #endif
+            const auto drawAt = PerfLog::Clock::now();
             Draw();
 #ifdef GBAW_EMBEDDED
             SecondFrame();
 #endif
+            const double drawMs = PerfLog::Ms(drawAt, PerfLog::Clock::now());
+            Perf().Add(PerfLog::DRAW, drawMs);
+            if (shownMs > 0) FastBudget::Mean(fast.rest, shownMs + drawMs);
             if (testMode) ScriptShots();
             const Uint64 beforePresent = SDL_GetPerformanceCounter();
             SDL_RenderPresent(ren);
+            Perf().Add(PerfLog::PRESENT, (double)(SDL_GetPerformanceCounter() - beforePresent) * 1000 / freq);
+            if (core && screen == PLAY && !paused) Perf().Picture(PerfWhere(lockToVsync), asked);
+            else Perf().Pause();
             const bool wasUnpaced = presentClock.unpaced;
             if (realTime && presentClock.Observe((double)(SDL_GetPerformanceCounter() - beforePresent) / freq))
             {

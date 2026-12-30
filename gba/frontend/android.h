@@ -67,6 +67,33 @@ inline bool Call(const char* name, bool returnsBool)
     return r;
 }
 
+// The performance log's text saved where the player can send it from; where that was, or "".
+inline std::string SaveLog(const std::string& text)
+{
+    JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
+    jclass c = env ? ActivityClass(env) : nullptr;
+    if (!c) return "";
+    std::string out;
+    jmethodID m = env->GetStaticMethodID(c, "saveLog", "([B)Ljava/lang/String;");
+    jbyteArray b = m ? env->NewByteArray((jsize)text.size()) : nullptr;
+    if (b)
+    {
+        env->SetByteArrayRegion(b, 0, (jsize)text.size(), (const jbyte*)text.data());
+        jstring s = (jstring)env->CallStaticObjectMethod(c, m, b);
+        if (!env->ExceptionCheck() && s)
+        {
+            const char* u = env->GetStringUTFChars(s, nullptr);
+            out = u ? u : "";
+            if (u) env->ReleaseStringUTFChars(s, u);
+            env->DeleteLocalRef(s);
+        }
+        env->DeleteLocalRef(b);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(c);
+    return out;
+}
+
 inline void ChooseFolder() { Call("chooseFolder", false); }
 inline bool Picking() { return Call("picking", true); }
 

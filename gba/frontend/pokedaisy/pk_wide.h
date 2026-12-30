@@ -189,6 +189,11 @@ int pk_wide_view(struct mCore* core, const uint32_t* frame, uint32_t* out, struc
 /** Instead of pk_wide_view, for a frame that won't be shown (fast-forward runs several per screen refresh): keeps the
  * game's RAM after it, as the next frame drawn needs, without drawing anything - most of WIDE's cost. */
 void pk_wide_skip(struct mCore* core, const uint32_t* frame);
+/** FullDex: on, the map comes and goes at once instead of dissolving over 16 frames (each one the whole window drawn
+ * again), and a black or white frame is filled in: a map's loading cost several times an ordinary frame. */
+void pk_wide_cut(int on);
+/** FullDex: 1 while a frame nobody sees has to be drawn all the same (FOLLOWER, RIDE ON and FREE FLIGHT step with it). */
+int pk_wide_frame_drawn(void);
 
 /** pk_wide_skip for a fast-forwarded frame that IS shown: the RAM history kept, and `out` (view.w x view.h) gets the frame
  * with the ambient glow (the blur rewind and the menus show) around it instead of the rebuilt scene - cheap, no map read.
@@ -249,7 +254,8 @@ int pk_wide_map_cam(int* x, int* y);
 /** FullDex: on, the field's frames are drawn without their text boxes, menus and signs (and the sprites that go with them),
  * from the next frame on. */
 void pk_wide_ui_split(int on);
-/** FullDex: those of the frame just drawn, 240 x 160, 0 where there's nothing; the alpha is how solid. 0 = none left out. */
+/** FullDex: those of the frame just drawn, 240 x 160, 0 where there's nothing; the alpha is how solid. 0 = no
+ * text on screen, -1 = the frame was drawn whole. */
 int pk_wide_ui(uint32_t* out);
 /** FullDex: the current map's size in metatiles; returns how many maps are beside it, or -1 (no map on screen). */
 int pk_wide_map_size(int* w, int* h);

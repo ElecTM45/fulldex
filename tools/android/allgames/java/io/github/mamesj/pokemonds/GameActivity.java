@@ -337,6 +337,33 @@ public class GameActivity extends SDLActivity {
         } catch (java.io.IOException error) { return false; }
     }
 
+    // The performance log (gba/frontend/perf_log.h), into Downloads: a new file of the app's own there needs no
+    // permission from Android 10 on. Before that, the app's folder on the shared storage. Where it went, "" if nowhere.
+    public static String saveLog(byte[] text) {
+        if (self == null) return "";
+        String name = "fulldex-log-" + new java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US).format(new java.util.Date()) + ".txt";
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues v = new android.content.ContentValues();
+                v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                Uri to = self.getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (to != null) {
+                    try (java.io.OutputStream out = self.getContentResolver().openOutputStream(to)) {
+                        if (out != null) { out.write(text); return Environment.DIRECTORY_DOWNLOADS + "/" + name; }
+                    }
+                }
+            }
+        } catch (Exception error) { Log.w("FullDex", "saveLog", error); }
+        File own = self.getExternalFilesDir(null);
+        if (own == null) return "";
+        try (FileOutputStream out = new FileOutputStream(new File(own, name))) {
+            out.write(text);
+            return own.getPath() + "/" + name;
+        } catch (java.io.IOException error) { return ""; }
+    }
+
     public static boolean picking() {
         return picking;
     }

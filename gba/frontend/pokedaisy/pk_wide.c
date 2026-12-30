@@ -2789,6 +2789,7 @@ static uint32_t glowAt(const uint32_t* frame, int X, int Y, const int reach[4], 
 
 // --- the frame ---------------------------------------------------------------------------------------
 
+static bool cutScenes;              // pk_wide_cut
 static int mix;                     // 0..256: how much of the window is the drawn scene (the rest is the ambient glow)
 static int lastScore = -1;
 static int lastTorn;
@@ -4147,6 +4148,10 @@ int pk_wide_view(struct mCore* core, const uint32_t* frame, uint32_t* out, struc
 #endif
 }
 
+void pk_wide_cut(int on) { cutScenes = on != 0; }
+
+int pk_wide_frame_drawn(void) { return followOn || rideOn || flyOn; }
+
 void pk_wide_skip(struct mCore* core, const uint32_t* frame) {
     struct PkWideView v = { 0, 0, 1, 1 };
     pk_wide_view(core, frame, NULL, v, NULL);
@@ -4420,7 +4425,7 @@ static void uiEnd(struct GBAVideoRenderer* r) {
 }
 
 int pk_wide_ui(uint32_t* out) {
-    if (!uiHidden || !hookGba) return 0;
+    if (!uiHidden || !hookGba) return -1;
     G = hookGba;
     const uint8_t* vram = (const uint8_t*) G->video.vram;
     bool any = false;
@@ -4628,7 +4633,7 @@ static void fullDraw(const struct FullView* f) {
             else if (battle) drawBattleRegion(0, 0, PK_WIDE_W, PK_WIDE_H, false, centre, PK_WIDE_W, alpha);   // holes show the backdrop, as the PPU does
             else drawMenuRegion(0, 0, PK_WIDE_W, PK_WIDE_H, false, centre, PK_WIDE_W, alpha, NULL);
         }
-        mix = mixSnap || mix + MIX_STEP > 256 ? 256 : mix + MIX_STEP;
+        mix = mixSnap || cutScenes || mix + MIX_STEP > 256 ? 256 : mix + MIX_STEP;
         mixSnap = false;
     } else {
         if (!f->hold) mix = mix - MIX_STEP < 0 ? 0 : mix - MIX_STEP;   // the last scene, frozen, dissolves into the glow
@@ -4873,6 +4878,21 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
         else lastTorn = 1;
     }
 
+    if (cutScenes && fade && !centre && !flyHold) {
+        // (Nothing of the map to see: the frame's one colour goes on all round, rather than the window worked out again.)
+        needFrame();
+        for (int i = 0; i < v.w * v.h; i++) out[i] = frame[0];
+        for (int y = v.y < 0 ? 0 : v.y; y < PK_WIDE_H && y < v.y + v.h; y++)
+            for (int x = v.x < 0 ? 0 : v.x; x < PK_WIDE_W && x < v.x + v.w; x++)
+                out[(y - v.y) * v.w + x - v.x] = frame[y * PK_WIDE_W + x];
+#ifdef PK_WIDE_CACHE
+        holeLeft = false;
+        cachedLast = false;
+#endif
+        if (linesWanted && lineIoFrames < 2) lineIoFrames++;
+        prev = cur;
+        return mix;
+    }
 #ifdef PK_WIDE_CACHE
     holeLeft = false;
     int cacheBgs = 0;
