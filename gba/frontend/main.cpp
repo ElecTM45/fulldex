@@ -19,7 +19,6 @@
 #include <mgba/core/serialize.h>
 #include <mgba/internal/gba/gba.h>
 #include <mgba-util/audio-buffer.h>
-#include <mgba-util/audio-resampler.h>
 #include <mgba-util/vfs.h>
 
 #include <SDL.h>
@@ -85,6 +84,7 @@ extern "C" int pk_wide_take_fail;   // pk_wide.c, test log only
 #endif
 
 #include "perf_log.h"
+#include "sound_rate.h"
 #include "android.h"
 #include "games.h"
 #include "gameplay.h"
@@ -943,8 +943,7 @@ struct App
     // Sound
     SDL_AudioDeviceID audio = 0;
     SDL_AudioSpec have{};
-    struct mAudioResampler resampler{};
-    struct mAudioBuffer audioOut{};
+    SoundRate soundRate;
     std::vector<int16_t> audioTmp;
 
     // Input
@@ -1147,7 +1146,6 @@ struct App
         IosAudioPlaysWhenSilent();
 #endif
         fprintf(stderr, "[gba] sound: %d Hz, %d samples a buffer\n", have.freq, (int)have.samples);
-        mAudioBufferInit(&audioOut, 16384, 2);
         audioTmp.resize(16384 * 2);
     }
 
@@ -1185,10 +1183,6 @@ struct App
         if ((ff || tapSlow) && set.Get("ff_mute") == "1") queue = false;
         double nudge = ff ? 0 : (target - queued) / target * 0.005;
         nudge = std::max(-0.005, std::min(0.005, nudge));
-        mAudioResamplerSetSource(&resampler, buf, core->audioSampleRate(core) / ratio, true);
-        mAudioResamplerSetDestination(&resampler, &audioOut, have.freq * (1 + nudge));
-        mAudioResamplerProcess(&resampler);
-        size_t n = mAudioBufferRead(&audioOut, audioTmp.data(), audioTmp.size() / 2);
         std::shared_ptr<const GbaFfMusic::Clip> clip;
         bool waitClip = false;
         if (ff && queue && ffMusic.Supported() && ffKey)
@@ -1196,6 +1190,9 @@ struct App
             clip = ffMusic.Get(ffKey);
             waitClip = !clip && ffMusic.WillHave(ffKey);
         }
+        size_t n = 0;
+        if (clip || waitClip || !queue) soundRate.Drop(buf);   // (not heard)
+        else n = soundRate.Run(buf, core->audioSampleRate(core) / ratio / (have.freq * (1 + nudge)), audioTmp.data(), audioTmp.size() / 2);
         if (clip)
         {
             // The song's own recording, from where it would be had it played at 1x since it started.
@@ -1367,7 +1364,7 @@ struct App
         paused = false;
         fastToggle = set.Get("fast_lock") == "1";
         holdKeys = true;
-        mAudioResamplerInit(&resampler, mINTERPOLATOR_SINC);
+        soundRate.Clear();
         if (audio)
         {
             SDL_ClearQueuedAudio(audio);
@@ -1406,7 +1403,6 @@ struct App
             SDL_PauseAudioDevice(audio, 1);
             SDL_ClearQueuedAudio(audio);
         }
-        mAudioResamplerDeinit(&resampler);
         ffMusic.Stop();
         fly.Forget();
         boxes.Forget();
@@ -1719,8 +1715,9 @@ struct App
                 pk_wide_ui_split(a.uiAsked);
             }
         } atEnd{ *this, e, shown, flying };
-        for (int y = 0; y < GbaH; y++)
-            memcpy(frame240.data() + (size_t)y * GbaW, video.data() + (size_t)y * MaxW + e, GbaW * 4);
+        if (shown)
+            for (int y = 0; y < GbaH; y++)
+                memcpy(frame240.data() + (size_t)y * GbaW, video.data() + (size_t)y * MaxW + e, GbaW * 4);
         int ow = 0, oh = 0;
         if (ren) SDL_GetRendererOutputSize(ren, &ow, &oh);
         camera.viewW = ow;
@@ -1942,7 +1939,8 @@ struct App
 #endif
     }
 
-    void RunFrame(bool sound, bool ff = false, bool shown = true)
+    // note: a frame not shown whose memory the next one needs (pk_wide_skip): the last before a shown one.
+    void RunFrame(bool sound, bool ff = false, bool shown = true, bool note = true)
     {
         const int e = WantedExtra();
         if (e != wideExtra)
@@ -1989,7 +1987,7 @@ struct App
         if (raReady && ra->frame) ra->frame(ra->ud);
 #endif
         if (touchTapFrames > 0 && --touchTapFrames == 0) touchTap = 0;
-        ZoomFrame(shown);
+        if (shown || note) ZoomFrame(shown);
         if (ffMusic.Supported())
         {
             const uint32_t k = GbaFfMusic::CurrentKey(core);
@@ -6326,11 +6324,25 @@ struct App
         c.TextCentred(c.w / 2, c.h - 14, Hint("UP/DOWN: CHOOSE   LEFT/RIGHT: CHANGE   ESC: BACK", "D-PAD: CHOOSE AND CHANGE   B: BACK", "TAP TO CHOOSE, AGAIN TO CHANGE"), 1, Colour::Hint);
     }
 
+    std::vector<uint32_t> uiSent;   // what uiTex holds
+
     void Draw()
     {
+        const auto t0 = PerfLog::Clock::now();
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
+        const auto t1 = PerfLog::Clock::now();
         if (core) DrawGame();
+        const auto t2 = PerfLog::Clock::now();
+        struct AtEnd
+        {
+            PerfLog::Clock::time_point t0, t1, t2;
+            ~AtEnd()
+            {
+                double* s = Perf().step;
+                s[0] = PerfLog::Ms(t0, t1); s[1] = PerfLog::Ms(t1, t2); s[2] = PerfLog::Ms(t2, PerfLog::Clock::now());
+            }
+        } atEnd{ t0, t1, t2 };
 #ifdef GBAW_EMBEDDED
         if (core && screen == PLAY && !paused) DrawNav();
 #endif
@@ -6470,6 +6482,7 @@ struct App
             {
                 if (uiTex) SDL_DestroyTexture(uiTex);
                 uiTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, ui.w, ui.h);
+                uiSent.clear();
                 uiTexW = ui.w;
                 uiTexH = ui.h;
                 if (uiTex)
@@ -6480,7 +6493,12 @@ struct App
             }
             if (uiTex)
             {
-                SDL_UpdateTexture(uiTex, nullptr, ui.px.data(), ui.w * 4);
+                // (Sent only when it isn't what the texture holds: a megabyte or so, for buttons that seldom change.)
+                if (uiSent.size() != ui.px.size() || memcmp(uiSent.data(), ui.px.data(), ui.px.size() * 4))
+                {
+                    SDL_UpdateTexture(uiTex, nullptr, ui.px.data(), ui.w * 4);
+                    uiSent.assign(ui.px.begin(), ui.px.end());
+                }
                 const SDL_Rect dst = { (ow - ui.w * k) / 2, (oh - ui.h * k) / 2, ui.w * k, ui.h * k };
                 SDL_RenderCopy(ren, uiTex, nullptr, &dst);
             }
@@ -6549,6 +6567,11 @@ struct App
                 SaveAutomatic();
                 break;
 #endif
+            case SDL_RENDER_TARGETS_RESET:
+            case SDL_RENDER_DEVICE_RESET:
+            case SDL_APP_DIDENTERFOREGROUND:
+                uiSent.clear();   // (the texture may have lost it)
+                break;
             case SDL_QUIT:
                 quit = true;
                 break;
@@ -7020,7 +7043,7 @@ struct App
         const bool canLock = realTime && !getenv("GBAW_TEST_CLOCK");
         bool lockToVsync = false;
         PresentClock presentClock;
-        FastBudget fast;
+        FastPace fast;
         int vsyncCount = 0, lastEven = 0;
         if (realTime) Note("screen %d Hz", refresh);
         Uint64 vsyncCheckStart = SDL_GetPerformanceCounter();
@@ -7074,7 +7097,8 @@ struct App
             const double dt = (double)(now - last) / freq;
             last = now;
             const unsigned long long framesBefore = gameFrames;
-            double shownMs = 0;
+            double fastMs = 0;
+            int fastSpeed = 1;
             int asked = 1;
             if (core && screen == PLAY && !paused)
             {
@@ -7115,20 +7139,18 @@ struct App
                     for (int i = 0; i < run * speed; i++) RunFrame(true, speed > 1, i == run * speed - 1);
                 else if (run > 0)
                 {
-                    // (As many as fit before the next picture is due, not more the later it is: FastBudget.)
-                    const int least = std::min(run, 2), n = least * speed;
+                    // (A number of them the phone keeps up with, not more the later the last picture was: FastPace.)
+                    const int n = fast.Frames(run, speed);
                     const auto t0 = PerfLog::Clock::now();
                     for (int i = 0; i < n; i++)
                     {
                         const auto t = PerfLog::Clock::now();
-                        const bool last = fast.Last(i, n, least, PerfLog::Ms(t0, t));
-                        RunFrame(true, true, last);
-                        const double ms = PerfLog::Ms(t, PerfLog::Clock::now());
-                        if (!last) { FastBudget::Mean(fast.hidden, ms); continue; }
-                        shownMs = ms;
-                        if (i < n - 1) Perf().cut++;
-                        break;
+                        RunFrame(true, true, i == n - 1, i == n - 2);
+                        if (i < n - 1) fast.Hidden(PerfLog::Ms(t, PerfLog::Clock::now()));
                     }
+                    if (n < speed) Perf().cut++;
+                    fastMs = PerfLog::Ms(t0, PerfLog::Clock::now());
+                    fastSpeed = speed;
                 }
                 if (run > 0) { SceneFrame(); FogFrame(); DayNightFrame(); FollowerFrame(); }
             }
@@ -7150,7 +7172,7 @@ struct App
 #endif
             const double drawMs = PerfLog::Ms(drawAt, PerfLog::Clock::now());
             Perf().Add(PerfLog::DRAW, drawMs);
-            if (shownMs > 0) FastBudget::Mean(fast.rest, shownMs + drawMs);
+            if (fastMs > 0) fast.Done(fastSpeed, fastMs + drawMs);
             if (testMode) ScriptShots();
             const Uint64 beforePresent = SDL_GetPerformanceCounter();
             SDL_RenderPresent(ren);

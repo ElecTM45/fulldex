@@ -20,7 +20,8 @@ struct PerfLog
     std::deque<std::string> lines;
     Clock::time_point start = Clock::now(), since = start, lastPicture = start;
     double sum[PARTS] = {}, top[PARTS] = {}, now[PARTS] = {}, gap = 0;
-    int count[PARTS] = {}, pictures = 0, frames = 0, cut = 0, slow = 0, seen = 0;
+    int count[PARTS] = {}, pictures = 0, frames = 0, cut = 0, slow = 0, seen = 0, jerks = 0;
+    double step[3] = {};   // Draw's own parts, the last picture's: clearing (where a wait for the screen's buffer shows), the game, the buttons and text
     bool first = true;
 
     static double Ms(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
@@ -66,6 +67,7 @@ struct PerfLog
         const double wait = Ms(lastPicture, t);
         lastPicture = t;
         gap = std::max(gap, wait);
+        if (now[DRAW] > 8 && jerks++ < 2) Line("DIBUJO %.1f ms: preparar %.1f juego %.1f textos %.1f", now[DRAW], step[0], step[1], step[2]);
         if (wait > 45 && slow++ < 4)
             Line("LENTA %.0f ms: oculto %.1f visto %.1f vista %.1f resto %.1f dibujo %.1f pantalla %.1f | %s", wait, now[HIDDEN], now[SHOWN],
                  now[VIEW], now[REST], now[DRAW], now[PRESENT], where.c_str());
@@ -94,24 +96,62 @@ private:
         std::fill(now, now + PARTS, 0.0);
         std::fill(count, count + PARTS, 0);
         gap = 0;
-        pictures = frames = cut = slow = seen = 0;
+        pictures = frames = cut = slow = seen = jerks = 0;
     }
 };
 
 inline PerfLog& Perf() { static PerfLog p; return p; }
 
-// How many of the game's frames fit in one picture while fast forwarding. By the clock, a picture that came late asked for
-// more frames, which made the next one later still: after a map's loading it stayed at a third of the pictures for good.
-struct FastBudget
+// How many of the game's frames to run for each picture while fast forwarding. By the clock, a picture that came late asked
+// for more frames, which made the next one later still: after a map's loading it stayed at a third of the pictures for good.
+// So it's a number of frames a picture, whatever the clock says, taken down only when the work really doesn't fit, a few
+// pictures out of the last ones, and put back up soon after. What a frame costs can't settle it beforehand: a phone lowers
+// its clock when there's less to do, and the same frame then takes half as long again (a first version, going by the cost,
+// cut the speed, saw the frames get dearer, and cut it again, down to 1X).
+struct FastPace
 {
-    double hidden = 2, rest = 6;   // ms: a frame nobody sees; the shown one, its view and the drawing (running means)
-    static constexpr double Picture = 1000.0 / 60 - 1.0;
+    static constexpr double Tick = 1000.0 / 60;
+    int level = 0, late = 0, good = 0, hold = 20, grace = 0, sinceUp = 1000;   // frames a picture (0: all asked for); pictures late lately; on time in a row; how many before trying more; pictures the clock is given to come up after; pictures since then
+    double mean = 0, hidden = 0, best = 1000;          // ms: a picture's work; a frame nobody sees, and the least it has been lately
 
-    static void Mean(double& m, double ms) { m += (std::min(ms, m * 4 + 2) - m) * 0.15; }
-    // Whether frame i is the picture's last: n were asked for, at least `least` always run, `spent` ms gone so far.
-    bool Last(int i, int n, int least, double spent) const
+    int Frames(int run, int speed)
     {
-        return i >= n - 1 || (i >= least - 1 && spent + hidden + rest > Picture);
+        if (!level || level > speed) level = speed;
+        return std::max(std::min(run, 2), level);   // (never under the game's own speed)
+    }
+
+    // A picture's work, the frames and the drawing: `ms`.
+    void Done(int speed, double ms)
+    {
+        mean += (ms - mean) * 0.1;
+        sinceUp++;
+        if (ms > Tick * 0.98)
+        {
+            good = 0;
+            if (grace > 0) { grace--; return; }
+            late += 4;
+            // (Six or so close together: a phone's clock needs a moment to come up.)
+            if (late < 24 || level <= 1) { late = std::min(late, 24); return; }
+            level--;
+            late = 0;
+            mean = 0;
+            // (Only a try for more that didn't work makes the next one wait longer: a map's loading doesn't.)
+            hold = sinceUp < 120 ? std::min(hold * 3, 600) : 20;
+            return;
+        }
+        if (late > 0) late--;
+        if (grace > 0) grace--;
+        good++;
+        // (Room for one more at the clock the phone would go up to, as the cheapest frames of late say; or it's been a while.)
+        const double full = hidden > 0 ? std::min(1.0, best / hidden) : 1;
+        if (level < speed && good >= hold && (good >= 600 || (mean + hidden) * full < Tick * 0.97)) { level++; good = 0; grace = 20; sinceUp = 0; }
+    }
+
+    void Hidden(double ms)
+    {
+        if (!hidden) hidden = ms;
+        hidden += (std::min(ms, hidden * 4) - hidden) * 0.05;
+        best = std::min(best * 1.0001, hidden);
     }
 };
 
